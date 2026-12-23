@@ -1,0 +1,2233 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<script data-gemini-client-app-runtime="true" data-bard-client-injected="true">(function() {
+  // Rate limit: cap messages per 1000ms window to avoid freezing parent window on infinite log loops
+  var MAX_MESSAGES_PER_SEC = 100;
+  var windowStart = Date.now();
+  var sentCount = 0;
+  function postToParent(msg) {
+    var now = Date.now();
+    if (now - windowStart >= 1000) {
+      windowStart = now;
+      sentCount = 0;
+    }
+    if (sentCount >= MAX_MESSAGES_PER_SEC) {
+      return;
+    }
+    sentCount++;
+    window.parent.postMessage(msg, '*');
+  }
+
+  // 1. Console & Error Interception
+  var originalConsoleLog = console.log;
+  var originalConsoleWarn = console.warn;
+  var originalConsoleError = console.error;
+
+  function stringifyArg(arg) {
+    if (arg instanceof Error) {
+      return arg.message || String(arg);
+    }
+    if (typeof arg === 'object' && arg !== null) {
+      try {
+        return JSON.stringify(arg);
+      } catch (e) {
+        return '[Circular Object]';
+      }
+    }
+    return String(arg);
+  }
+
+  function stringifyArgs(args) {
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+      parts.push(stringifyArg(args[i]));
+    }
+    return parts.join(' ');
+  }
+
+  function getErrorDetails(err) {
+    if (err instanceof Error) {
+      return {
+        message: err.message || String(err),
+        name: err.name || 'Error',
+        stack: err.stack || null
+      };
+    }
+    try {
+      return {
+        message: typeof err === 'string' ? err : JSON.stringify(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    } catch (e) {
+      return {
+        message: String(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    }
+  }
+
+  console.log = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'log',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleLog) {
+      originalConsoleLog.apply(console, args);
+    }
+  };
+
+  console.warn = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'warn',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleWarn) {
+      originalConsoleWarn.apply(console, args);
+    }
+  };
+
+  console.error = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var errArg = null;
+    for (var i = 0; i < args.length; i++) {
+      if (args[i] instanceof Error || (args[i] && typeof args[i] === 'object' && 'stack' in args[i])) {
+        errArg = args[i];
+        break;
+      }
+    }
+    var first = args[0];
+    var details = getErrorDetails(errArg || first);
+    var name = first instanceof Error ? getErrorDetails(first).name : 'ConsoleLoggedError';
+    var message = args.length > 1 ? stringifyArgs(args) : details.message;
+    postToParent({
+      type: 'error',
+      source: 'CONSOLE_ERROR',
+      message: message,
+      name: name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+    if (originalConsoleError) {
+      originalConsoleError.apply(console, args);
+    }
+  };
+
+  window.addEventListener('error', function(event) {
+    var details = event.error ? getErrorDetails(event.error) : {
+      message: event.message || 'Script error',
+      name: 'GlobalError',
+      stack: null
+    };
+    postToParent({
+      type: 'error',
+      source: 'global',
+      message: details.message,
+      name: details.name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  window.addEventListener('unhandledrejection', function(event) {
+    var details = getErrorDetails(event.reason);
+    postToParent({
+      type: 'error',
+      source: 'unhandledrejection',
+      message: details.message || 'Unhandled Promise Rejection',
+      name: details.name || 'UnhandledRejection',
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  // 2. Prevent Scroll Chaining
+(function() {
+  if (window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__) {
+    return;
+  }
+  window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__ = true;
+
+  var SCROLL_KEYS = {
+    'ArrowUp': 1, 'ArrowDown': 1, 'ArrowLeft': 1, 'ArrowRight': 1,
+    ' ': 1, 'Spacebar': 1, 'PageUp': 1, 'PageDown': 1, 'Home': 1, 'End': 1
+  };
+  var HORIZONTAL_KEYS = { 'ArrowLeft': 1, 'ArrowRight': 1 };
+  var SPACE_KEYS = { ' ': 1, 'Spacebar': 1 };
+  var INTERACTIVE_SPACE_SELECTOR =
+    "button, a, summary, [role='button'], [role='checkbox'], [role='tab'], [role='switch'], [role='menuitem'], [role='option'], [role='radio'], [role='slider']";
+
+  function isTextEntryTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    return tagName === 'INPUT' || tagName === 'TEXTAREA' ||
+      tagName === 'SELECT' || target.isContentEditable === true;
+  }
+
+  function isInteractiveSpaceTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    if (tagName === 'BUTTON' || tagName === 'A' || tagName === 'SUMMARY') {
+      return true;
+    }
+    return typeof target.closest === 'function' && Boolean(target.closest(INTERACTIVE_SPACE_SELECTOR));
+  }
+
+  function canScroll(node, horizontal) {
+    var overflows = horizontal ? node.scrollWidth > node.clientWidth
+                               : node.scrollHeight > node.clientHeight;
+    if (!overflows) return false;
+    var style = window.getComputedStyle(node);
+    var overflow = horizontal ? style.overflowX : style.overflowY;
+    return overflow === 'auto' || overflow === 'scroll';
+  }
+
+  function hasScrollableAncestor(target, horizontal) {
+    var node = target;
+    while (node && node !== document.documentElement) {
+      if (canScroll(node, horizontal)) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function rootCanScroll(horizontal) {
+    var scroller = document.scrollingElement || document.documentElement;
+    if (!scroller) return false;
+    return horizontal ? scroller.scrollWidth > window.innerWidth + 1
+                      : scroller.scrollHeight > window.innerHeight + 1;
+  }
+
+  window.addEventListener('keydown', function(event) {
+    if (!SCROLL_KEYS[event.key]) return;
+    if (event.defaultPrevented) return;
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (isTextEntryTarget(event.target)) return;
+    if (SPACE_KEYS[event.key] && isInteractiveSpaceTarget(event.target)) return;
+
+    var horizontal = !!HORIZONTAL_KEYS[event.key];
+    if (rootCanScroll(horizontal)) return;
+    if (hasScrollableAncestor(event.target, horizontal)) return;
+
+    event.preventDefault();
+  }, { passive: false });
+})();
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+  var PROTOCOL_RELATIVE_RE = /^\/\/[^/\s\\]/;
+
+  function postBlocked(href) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(
+        {
+          type: 'blockedRelativeNavigation',
+          href: typeof href === 'string' ? href.slice(0, 200) : ''
+        },
+        '*'
+      );
+    }
+  }
+
+  function parseHttpUrl(raw) {
+    try {
+      var parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed;
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  // SafeContentFrame runs on protocol 'blob:' with origin 'https://<hash>.scf.usercontent.goog'
+  // (or on 'https:' under unsafeDocumentWrite), so compare origin regardless of loc.protocol.
+  function isSameSandboxOriginHttpUrl(parsed) {
+    var loc = window.location;
+    return Boolean(loc && loc.origin && loc.origin !== 'null' && parsed.origin === loc.origin);
+  }
+
+  function isSameDocumentHashUrl(parsed) {
+    var loc = window.location;
+    if (!loc || !parsed.hash) {
+      return false;
+    }
+    return (
+      parsed.protocol === loc.protocol &&
+      parsed.origin === loc.origin &&
+      parsed.pathname === loc.pathname &&
+      parsed.search === loc.search
+    );
+  }
+
+  // Action-less forms and href="" resolve to the current blob: URL (plus a query string for GET),
+  // which cannot be re-fetched and lands on an error page instead of reloading the preview.
+  function isCurrentBlobDocumentUrl(parsed) {
+    var loc = window.location;
+    if (!loc || loc.protocol !== 'blob:' || parsed.protocol !== 'blob:') {
+      return false;
+    }
+    var currentHref = typeof loc.href === 'string' ? loc.href : '';
+    return parsed.href.split(/[?#]/)[0] === currentHref.split(/[?#]/)[0];
+  }
+
+  function getExternalBaseUrl() {
+    var baseEl = document.querySelector('base[href]');
+    if (!baseEl) {
+      return null;
+    }
+    var rawBase = (baseEl.getAttribute('href') || '').trim();
+    if (!rawBase) {
+      return null;
+    }
+    var candidate = PROTOCOL_RELATIVE_RE.test(rawBase) ? 'https:' + rawBase : rawBase;
+    var parsed = parseHttpUrl(candidate);
+    if (!parsed || isSameSandboxOriginHttpUrl(parsed)) {
+      return null;
+    }
+    return parsed;
+  }
+
+  function getTargetElement(target) {
+    if (!target) {
+      return null;
+    }
+    return target.nodeType === 1 ? target : target.parentElement || null;
+  }
+
+  function isPrimaryUnmodifiedClick(event) {
+    return (
+      (typeof event.button !== 'number' || event.button === 0) &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    );
+  }
+
+  function openExternalUrl(url) {
+    if (typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  function handleExternalOrSameOriginHttp(event, rawHref, parsed, targetAttr, forceOpenInNewTab) {
+    if (isSameDocumentHashUrl(parsed)) {
+      return;
+    }
+    if (isSameSandboxOriginHttpUrl(parsed)) {
+      event.preventDefault();
+      postBlocked(rawHref);
+      return;
+    }
+    if ((forceOpenInNewTab || targetAttr !== '_blank') && isPrimaryUnmodifiedClick(event)) {
+      event.preventDefault();
+      openExternalUrl(parsed.href);
+    }
+  }
+
+  // Bubble phase on window so guest SPA routers and document click listeners that call
+  // event.preventDefault() run before this fallback intercepts the navigation.
+  window.addEventListener('click', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element || typeof element.closest !== 'function') {
+      return;
+    }
+    var anchor = element.closest('a[href], area[href]');
+    if (!anchor || anchor.hasAttribute('download')) {
+      return;
+    }
+    var rawHref = (anchor.getAttribute('href') || '').trim();
+    // Empty href="" is a cross-document navigation to the current document (or <base href>), so it
+    // falls through to the external-base / blocked handling below instead of returning early.
+    if (rawHref.charAt(0) === '#') {
+      return;
+    }
+    var targetAttr = (anchor.getAttribute('target') || '').trim().toLowerCase();
+    var isBlob = Boolean(window.location && window.location.protocol === 'blob:');
+
+    if (PROTOCOL_RELATIVE_RE.test(rawHref)) {
+      var protoUrl = parseHttpUrl('https:' + rawHref);
+      if (protoUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, protoUrl, targetAttr, isBlob);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawHref)) {
+      var scheme = rawHref.slice(0, rawHref.indexOf(':') + 1).toLowerCase();
+      if (scheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawHref);
+        return;
+      }
+      if (scheme !== 'http:' && scheme !== 'https:') {
+        return;
+      }
+      var httpUrl = parseHttpUrl(rawHref);
+      if (httpUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, httpUrl, targetAttr, false);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedExternal = new URL(rawHref, externalBase.href);
+        if (resolvedExternal.protocol === 'http:' || resolvedExternal.protocol === 'https:') {
+          if (targetAttr !== '_blank' && isPrimaryUnmodifiedClick(event)) {
+            event.preventDefault();
+            openExternalUrl(resolvedExternal.href);
+          }
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawHref);
+  });
+
+  // Bubble-phase submit fallback so relative/same-origin/actionless <form> submissions are blocked
+  // on browsers without Navigation API and on target="_blank" forms while preserving SPA onSubmit
+  // handlers that call event.preventDefault() and in-document method="dialog" forms.
+  window.addEventListener('submit', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element) {
+      return;
+    }
+    var form =
+      element.tagName && element.tagName.toUpperCase() === 'FORM'
+        ? element
+        : typeof element.closest === 'function'
+          ? element.closest('form')
+          : null;
+    if (!form || typeof form.getAttribute !== 'function') {
+      return;
+    }
+    var submitter = event.submitter;
+    var hasSubmitterMethod = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formmethod')
+    );
+    var method = (
+      (hasSubmitterMethod ? submitter.getAttribute('formmethod') : form.getAttribute('method')) || ''
+    )
+      .trim()
+      .toLowerCase();
+    if (method === 'dialog') {
+      return;
+    }
+    var hasSubmitterAction = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formaction')
+    );
+    var rawAction = (
+      (hasSubmitterAction ? submitter.getAttribute('formaction') : form.getAttribute('action')) || ''
+    ).trim();
+
+    if (PROTOCOL_RELATIVE_RE.test(rawAction)) {
+      var protoActionUrl = parseHttpUrl('https:' + rawAction);
+      if (protoActionUrl && isSameSandboxOriginHttpUrl(protoActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawAction)) {
+      var actionScheme = rawAction.slice(0, rawAction.indexOf(':') + 1).toLowerCase();
+      if (actionScheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawAction);
+        return;
+      }
+      if (actionScheme !== 'http:' && actionScheme !== 'https:') {
+        return;
+      }
+      var httpActionUrl = parseHttpUrl(rawAction);
+      if (httpActionUrl && isSameSandboxOriginHttpUrl(httpActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedAction = new URL(rawAction, externalBase.href);
+        if (
+          (resolvedAction.protocol === 'http:' || resolvedAction.protocol === 'https:') &&
+          !isSameSandboxOriginHttpUrl(resolvedAction)
+        ) {
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawAction);
+  });
+
+  // Defense-in-depth for cross-document relative navigations that bypass click/submit (for example
+  // programmatic form.submit() or clicks whose propagation was stopped without preventDefault).
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function(event) {
+      if (
+        event.defaultPrevented ||
+        !event.cancelable ||
+        event.hashChange ||
+        event.downloadRequest ||
+        event.navigationType === 'reload'
+      ) {
+        return;
+      }
+      var dest = event.destination;
+      if (!dest || dest.sameDocument) {
+        return;
+      }
+      var destUrl = typeof dest.url === 'string' ? dest.url.trim() : '';
+      var isBlockedDest = false;
+      if (!destUrl || destUrl === 'about:blank' || destUrl === 'about:blank#blocked') {
+        isBlockedDest = true;
+      } else {
+        try {
+          var parsedDest = new URL(destUrl);
+          if (
+            parsedDest.protocol === 'file:' ||
+            ((parsedDest.protocol === 'http:' || parsedDest.protocol === 'https:') &&
+              isSameSandboxOriginHttpUrl(parsedDest)) ||
+            isCurrentBlobDocumentUrl(parsedDest)
+          ) {
+            isBlockedDest = true;
+          }
+        } catch (err) {
+          isBlockedDest = true;
+        }
+      }
+      if (!isBlockedDest) {
+        return;
+      }
+      event.preventDefault();
+      var sourceEl = event.sourceElement;
+      var reportedHref = '';
+      if (sourceEl && typeof sourceEl.getAttribute === 'function') {
+        reportedHref = (
+          sourceEl.getAttribute('formaction') ||
+          sourceEl.getAttribute('href') ||
+          sourceEl.getAttribute('action') ||
+          ''
+        ).trim();
+        if (!reportedHref && sourceEl.form && typeof sourceEl.form.getAttribute === 'function') {
+          reportedHref = (sourceEl.form.getAttribute('action') || '').trim();
+        }
+      }
+      if (
+        !reportedHref &&
+        destUrl &&
+        destUrl.charAt(0) !== ':' &&
+        destUrl.indexOf('blob:') !== 0 &&
+        destUrl !== 'about:blank' &&
+        destUrl !== 'about:blank#blocked'
+      ) {
+        reportedHref = destUrl;
+      }
+      postBlocked(reportedHref);
+    });
+  }
+})();</script>
+<script data-bard-client-injected="true" data-gemini-inline-edit="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  document.addEventListener('input', function(event) {
+    var target = event.target;
+    if (
+      target &&
+      (target.isContentEditable === true ||
+        (typeof target.hasAttribute === 'function' && target.hasAttribute('contenteditable')))
+    ) {
+      if (!document.documentElement) {
+        return;
+      }
+      var clonedDoc = document.cloneNode(true);
+      var injectedScripts = clonedDoc.querySelectorAll('[data-bard-client-injected="true"]');
+      for (var i = 0; i < injectedScripts.length; i++) {
+        if (injectedScripts[i].parentNode) {
+          injectedScripts[i].parentNode.removeChild(injectedScripts[i]);
+        }
+      }
+      window.parent.postMessage(
+        {
+          type: 'inlineEdit',
+          html: '<!DOCTYPE html>\n' + clonedDoc.documentElement.outerHTML
+        },
+        '*'
+      );
+    }
+  });
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var OVERLAY_SELECTOR =
+    'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="combobox"][aria-expanded="true"]';
+
+  function isVisibleOverlay(element) {
+    if (element.closest('[hidden], [aria-hidden="true"], [inert]')) {
+      return false;
+    }
+    if (window.getComputedStyle(element).visibility === 'hidden') {
+      return false;
+    }
+    for (var cur = element; cur; cur = cur.parentElement) {
+      if (window.getComputedStyle(cur).display === 'none') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function hasOpenOverlay() {
+    var candidates = document.querySelectorAll(OVERLAY_SELECTOR);
+    for (var i = 0; i < candidates.length; i++) {
+      if (isVisibleOverlay(candidates[i])) {
+        return true;
+      }
+    }
+    try {
+      if (document.querySelector('[popover]:popover-open')) {
+        return true;
+      }
+    } catch (err) {}
+    return false;
+  }
+
+  function isNonEmptySearchInput(target) {
+    return Boolean(target) &&
+      target.tagName === 'INPUT' &&
+      typeof target.type === 'string' &&
+      target.type.toLowerCase() === 'search' &&
+      typeof target.value === 'string' &&
+      target.value.length > 0;
+  }
+
+  function hasTextSelection() {
+    var selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    return Boolean(selection) && !selection.isCollapsed && String(selection.toString()).trim().length > 0;
+  }
+
+  function isPlainEscape(event) {
+    return event.key === 'Escape' &&
+      !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      !event.isComposing && !event.repeat && event.keyCode !== 229;
+  }
+
+  var blockedOnCapture = false;
+  window.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape') {
+      blockedOnCapture =
+        hasOpenOverlay() || isNonEmptySearchInput(event.target) || hasTextSelection();
+    }
+  }, { capture: true });
+
+  window.addEventListener('keydown', function(event) {
+    if (!isPlainEscape(event) || event.defaultPrevented || blockedOnCapture) {
+      return;
+    }
+    setTimeout(function() {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'escapeKey' }, '*');
+      }
+    }, 0);
+  });
+})();</script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TILAPIANIGUDO — Fresh Farm Harvest &amp; Orders</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&amp;display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: { sans: ['Inter', 'system-ui', 'sans-serif'] },
+          colors: {
+            brand: {
+              50: '#f2fbf5',
+              100: '#dff4e6',
+              200: '#c0e8ce',
+              300: '#94d5ae',
+              400: '#5fba87',
+              500: '#389e68',
+              600: '#298053',
+              700: '#236644',
+              800: '#1f5238',
+              900: '#1a432f',
+              950: '#0d261a'
+            },
+            harvest: {
+              100: '#fef3c7',
+              200: '#fde68a',
+              300: '#fcd34d',
+              400: '#fbbf24',
+              500: '#f59e0b'
+            }
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    @media print {
+      body > header,
+      body > #statusToast,
+      body > section:not(#basket-section),
+      body > footer,
+      #basket-section > div > div:first-child,
+      #cartItemsList,
+      #submit-order > div:first-child,
+      #orderForm,
+      #submit-order > div:nth-child(3),
+      #submissionReceipt,
+      #orderPreview,
+      #bookkeepingPanel {
+        display: none !important;
+      }
+      #basket-section,
+      #basket-section > div,
+      #submit-order {
+        border: none !important;
+        box-shadow: none !important;
+        padding: 0 !important;
+        margin: 0 !important;
+      }
+      #printReceiptView {
+        display: block !important;
+        border: 1px solid #d6d3d1 !important;
+        box-shadow: none !important;
+        padding: 20px !important;
+        margin: 0 !important;
+      }
+    }
+  </style>
+<style>*, ::before, ::after{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }/* ! tailwindcss v3.4.17 | MIT License | https://tailwindcss.com */*,::after,::before{box-sizing:border-box;border-width:0;border-style:solid;border-color:#e5e7eb}::after,::before{--tw-content:''}:host,html{line-height:1.5;-webkit-text-size-adjust:100%;-moz-tab-size:4;tab-size:4;font-family:Inter, system-ui, sans-serif;font-feature-settings:normal;font-variation-settings:normal;-webkit-tap-highlight-color:transparent}body{margin:0;line-height:inherit}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,pre,samp{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;font-feature-settings:normal;font-variation-settings:normal;font-size:1em}small{font-size:80%}sub,sup{font-size:75%;line-height:0;position:relative;vertical-align:baseline}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}button,input,optgroup,select,textarea{font-family:inherit;font-feature-settings:inherit;font-variation-settings:inherit;font-size:100%;font-weight:inherit;line-height:inherit;letter-spacing:inherit;color:inherit;margin:0;padding:0}button,select{text-transform:none}button,input:where([type=button]),input:where([type=reset]),input:where([type=submit]){-webkit-appearance:button;background-color:transparent;background-image:none}:-moz-focusring{outline:auto}:-moz-ui-invalid{box-shadow:none}progress{vertical-align:baseline}::-webkit-inner-spin-button,::-webkit-outer-spin-button{height:auto}[type=search]{-webkit-appearance:textfield;outline-offset:-2px}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-file-upload-button{-webkit-appearance:button;font:inherit}summary{display:list-item}blockquote,dd,dl,figure,h1,h2,h3,h4,h5,h6,hr,p,pre{margin:0}fieldset{margin:0;padding:0}legend{padding:0}menu,ol,ul{list-style:none;margin:0;padding:0}dialog{padding:0}textarea{resize:vertical}input::placeholder,textarea::placeholder{opacity:1;color:#9ca3af}[role=button],button{cursor:pointer}:disabled{cursor:default}audio,canvas,embed,iframe,img,object,svg,video{display:block;vertical-align:middle}img,video{max-width:100%;height:auto}[hidden]:where(:not([hidden=until-found])){display:none}.sticky{position:sticky}.top-0{top:0px}.z-30{z-index:30}.mx-auto{margin-left:auto;margin-right:auto}.mb-1{margin-bottom:0.25rem}.mt-1{margin-top:0.25rem}.block{display:block}.flex{display:flex}.inline-flex{display:inline-flex}.grid{display:grid}.hidden{display:none}.h-10{height:2.5rem}.h-16{height:4rem}.h-6{height:1.5rem}.h-8{height:2rem}.w-10{width:2.5rem}.w-28{width:7rem}.w-36{width:9rem}.w-6{width:1.5rem}.w-full{width:100%}.w-7{width:1.75rem}.w-8{width:2rem}.max-w-2xl{max-width:42rem}.max-w-6xl{max-width:72rem}.flex-1{flex:1 1 0%}.flex-col{flex-direction:column}.flex-wrap{flex-wrap:wrap}.items-start{align-items:flex-start}.items-center{align-items:center}.justify-center{justify-content:center}.justify-between{justify-content:space-between}.gap-1\.5{gap:0.375rem}.gap-2{gap:0.5rem}.gap-3{gap:0.75rem}.gap-4{gap:1rem}.gap-5{gap:1.25rem}.gap-6{gap:1.5rem}.gap-8{gap:2rem}.space-y-1 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.25rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.25rem * var(--tw-space-y-reverse))}.space-y-2 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.5rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.5rem * var(--tw-space-y-reverse))}.space-y-3 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.75rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.75rem * var(--tw-space-y-reverse))}.space-y-4 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1rem * var(--tw-space-y-reverse))}.space-y-5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1.25rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1.25rem * var(--tw-space-y-reverse))}.space-y-6 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1.5rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1.5rem * var(--tw-space-y-reverse))}.divide-y > :not([hidden]) ~ :not([hidden]){--tw-divide-y-reverse:0;border-top-width:calc(1px * calc(1 - var(--tw-divide-y-reverse)));border-bottom-width:calc(1px * var(--tw-divide-y-reverse))}.divide-brand-800\/70 > :not([hidden]) ~ :not([hidden]){border-color:rgb(31 82 56 / 0.7)}.divide-stone-100 > :not([hidden]) ~ :not([hidden]){--tw-divide-opacity:1;border-color:rgb(245 245 244 / var(--tw-divide-opacity, 1))}.overflow-x-auto{overflow-x:auto}.whitespace-pre-wrap{white-space:pre-wrap}.rounded-2xl{border-radius:1rem}.rounded-3xl{border-radius:1.5rem}.rounded-full{border-radius:9999px}.rounded-lg{border-radius:0.5rem}.rounded-xl{border-radius:0.75rem}.border{border-width:1px}.border-2{border-width:2px}.border-b{border-bottom-width:1px}.border-t{border-top-width:1px}.border-dashed{border-style:dashed}.border-amber-400{--tw-border-opacity:1;border-color:rgb(251 191 36 / var(--tw-border-opacity, 1))}.border-brand-200{--tw-border-opacity:1;border-color:rgb(192 232 206 / var(--tw-border-opacity, 1))}.border-brand-300{--tw-border-opacity:1;border-color:rgb(148 213 174 / var(--tw-border-opacity, 1))}.border-brand-600{--tw-border-opacity:1;border-color:rgb(41 128 83 / var(--tw-border-opacity, 1))}.border-brand-700{--tw-border-opacity:1;border-color:rgb(35 102 68 / var(--tw-border-opacity, 1))}.border-brand-800{--tw-border-opacity:1;border-color:rgb(31 82 56 / var(--tw-border-opacity, 1))}.border-red-300{--tw-border-opacity:1;border-color:rgb(252 165 165 / var(--tw-border-opacity, 1))}.border-red-400\/40{border-color:rgb(248 113 113 / 0.4)}.border-stone-100{--tw-border-opacity:1;border-color:rgb(245 245 244 / var(--tw-border-opacity, 1))}.border-stone-200{--tw-border-opacity:1;border-color:rgb(231 229 228 / var(--tw-border-opacity, 1))}.border-stone-300{--tw-border-opacity:1;border-color:rgb(214 211 209 / var(--tw-border-opacity, 1))}.border-stone-400{--tw-border-opacity:1;border-color:rgb(168 162 158 / var(--tw-border-opacity, 1))}.border-white\/15{border-color:rgb(255 255 255 / 0.15)}.border-white\/20{border-color:rgb(255 255 255 / 0.2)}.border-white\/25{border-color:rgb(255 255 255 / 0.25)}.bg-amber-50{--tw-bg-opacity:1;background-color:rgb(255 251 235 / var(--tw-bg-opacity, 1))}.bg-brand-50{--tw-bg-opacity:1;background-color:rgb(242 251 245 / var(--tw-bg-opacity, 1))}.bg-brand-600{--tw-bg-opacity:1;background-color:rgb(41 128 83 / var(--tw-bg-opacity, 1))}.bg-brand-700{--tw-bg-opacity:1;background-color:rgb(35 102 68 / var(--tw-bg-opacity, 1))}.bg-brand-900{--tw-bg-opacity:1;background-color:rgb(26 67 47 / var(--tw-bg-opacity, 1))}.bg-brand-900\/40{background-color:rgb(26 67 47 / 0.4)}.bg-brand-900\/50{background-color:rgb(26 67 47 / 0.5)}.bg-brand-900\/70{background-color:rgb(26 67 47 / 0.7)}.bg-brand-900\/80{background-color:rgb(26 67 47 / 0.8)}.bg-brand-950{--tw-bg-opacity:1;background-color:rgb(13 38 26 / var(--tw-bg-opacity, 1))}.bg-brand-950\/60{background-color:rgb(13 38 26 / 0.6)}.bg-brand-950\/70{background-color:rgb(13 38 26 / 0.7)}.bg-harvest-400{--tw-bg-opacity:1;background-color:rgb(251 191 36 / var(--tw-bg-opacity, 1))}.bg-red-50{--tw-bg-opacity:1;background-color:rgb(254 242 242 / var(--tw-bg-opacity, 1))}.bg-stone-100{--tw-bg-opacity:1;background-color:rgb(245 245 244 / var(--tw-bg-opacity, 1))}.bg-stone-50{--tw-bg-opacity:1;background-color:rgb(250 250 249 / var(--tw-bg-opacity, 1))}.bg-stone-900{--tw-bg-opacity:1;background-color:rgb(28 25 23 / var(--tw-bg-opacity, 1))}.bg-white{--tw-bg-opacity:1;background-color:rgb(255 255 255 / var(--tw-bg-opacity, 1))}.bg-white\/10{background-color:rgb(255 255 255 / 0.1)}.bg-white\/95{background-color:rgb(255 255 255 / 0.95)}.bg-gradient-to-br{background-image:linear-gradient(to bottom right, var(--tw-gradient-stops))}.from-brand-950{--tw-gradient-from:#0d261a var(--tw-gradient-from-position);--tw-gradient-to:rgb(13 38 26 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.via-brand-900{--tw-gradient-to:rgb(26 67 47 / 0)  var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), #1a432f var(--tw-gradient-via-position), var(--tw-gradient-to)}.to-brand-800{--tw-gradient-to:#1f5238 var(--tw-gradient-to-position)}.p-2\.5{padding:0.625rem}.p-3\.5{padding:0.875rem}.p-4{padding:1rem}.p-5{padding:1.25rem}.p-6{padding:1.5rem}.px-2{padding-left:0.5rem;padding-right:0.5rem}.px-2\.5{padding-left:0.625rem;padding-right:0.625rem}.px-3{padding-left:0.75rem;padding-right:0.75rem}.px-3\.5{padding-left:0.875rem;padding-right:0.875rem}.px-4{padding-left:1rem;padding-right:1rem}.px-5{padding-left:1.25rem;padding-right:1.25rem}.px-6{padding-left:1.5rem;padding-right:1.5rem}.py-0\.5{padding-top:0.125rem;padding-bottom:0.125rem}.py-1{padding-top:0.25rem;padding-bottom:0.25rem}.py-1\.5{padding-top:0.375rem;padding-bottom:0.375rem}.py-2{padding-top:0.5rem;padding-bottom:0.5rem}.py-2\.5{padding-top:0.625rem;padding-bottom:0.625rem}.py-3{padding-top:0.75rem;padding-bottom:0.75rem}.py-8{padding-top:2rem;padding-bottom:2rem}.py-3\.5{padding-top:0.875rem;padding-bottom:0.875rem}.pb-20{padding-bottom:5rem}.pb-3{padding-bottom:0.75rem}.pb-4{padding-bottom:1rem}.pb-8{padding-bottom:2rem}.pt-1{padding-top:0.25rem}.pt-10{padding-top:2.5rem}.pt-2{padding-top:0.5rem}.pt-4{padding-top:1rem}.text-left{text-align:left}.text-center{text-align:center}.text-right{text-align:right}.font-mono{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace}.text-2xl{font-size:1.5rem;line-height:2rem}.text-3xl{font-size:1.875rem;line-height:2.25rem}.text-\[11px\]{font-size:11px}.text-lg{font-size:1.125rem;line-height:1.75rem}.text-sm{font-size:0.875rem;line-height:1.25rem}.text-xl{font-size:1.25rem;line-height:1.75rem}.text-xs{font-size:0.75rem;line-height:1rem}.text-base{font-size:1rem;line-height:1.5rem}.font-black{font-weight:900}.font-bold{font-weight:700}.font-extrabold{font-weight:800}.font-medium{font-weight:500}.font-semibold{font-weight:600}.uppercase{text-transform:uppercase}.leading-relaxed{line-height:1.625}.leading-tight{line-height:1.25}.tracking-tight{letter-spacing:-0.025em}.tracking-wider{letter-spacing:0.05em}.text-amber-950{--tw-text-opacity:1;color:rgb(69 26 3 / var(--tw-text-opacity, 1))}.text-brand-100{--tw-text-opacity:1;color:rgb(223 244 230 / var(--tw-text-opacity, 1))}.text-brand-200{--tw-text-opacity:1;color:rgb(192 232 206 / var(--tw-text-opacity, 1))}.text-brand-300{--tw-text-opacity:1;color:rgb(148 213 174 / var(--tw-text-opacity, 1))}.text-brand-700{--tw-text-opacity:1;color:rgb(35 102 68 / var(--tw-text-opacity, 1))}.text-brand-800{--tw-text-opacity:1;color:rgb(31 82 56 / var(--tw-text-opacity, 1))}.text-brand-900{--tw-text-opacity:1;color:rgb(26 67 47 / var(--tw-text-opacity, 1))}.text-brand-950{--tw-text-opacity:1;color:rgb(13 38 26 / var(--tw-text-opacity, 1))}.text-harvest-300{--tw-text-opacity:1;color:rgb(252 211 77 / var(--tw-text-opacity, 1))}.text-red-200{--tw-text-opacity:1;color:rgb(254 202 202 / var(--tw-text-opacity, 1))}.text-red-900{--tw-text-opacity:1;color:rgb(127 29 29 / var(--tw-text-opacity, 1))}.text-stone-100{--tw-text-opacity:1;color:rgb(245 245 244 / var(--tw-text-opacity, 1))}.text-stone-500{--tw-text-opacity:1;color:rgb(120 113 108 / var(--tw-text-opacity, 1))}.text-stone-600{--tw-text-opacity:1;color:rgb(87 83 78 / var(--tw-text-opacity, 1))}.text-stone-700{--tw-text-opacity:1;color:rgb(68 64 60 / var(--tw-text-opacity, 1))}.text-stone-800{--tw-text-opacity:1;color:rgb(41 37 36 / var(--tw-text-opacity, 1))}.text-stone-900{--tw-text-opacity:1;color:rgb(28 25 23 / var(--tw-text-opacity, 1))}.text-white{--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.underline{-webkit-text-decoration-line:underline;text-decoration-line:underline}.antialiased{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}.shadow{--tw-shadow:0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 1px 3px 0 var(--tw-shadow-color), 0 1px 2px -1px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-sm{--tw-shadow:0 1px 2px 0 rgb(0 0 0 / 0.05);--tw-shadow-colored:0 1px 2px 0 var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-xl{--tw-shadow:0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 20px 25px -5px var(--tw-shadow-color), 0 8px 10px -6px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.backdrop-blur{--tw-backdrop-blur:blur(8px);-webkit-backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia);backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia)}.transition{transition-property:color, background-color, border-color, fill, stroke, opacity, box-shadow, transform, filter, -webkit-text-decoration-color, -webkit-backdrop-filter;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform, filter, backdrop-filter;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform, filter, backdrop-filter, -webkit-text-decoration-color, -webkit-backdrop-filter;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.selection\:bg-brand-200 *::selection{--tw-bg-opacity:1;background-color:rgb(192 232 206 / var(--tw-bg-opacity, 1))}.selection\:text-brand-950 *::selection{--tw-text-opacity:1;color:rgb(13 38 26 / var(--tw-text-opacity, 1))}.selection\:bg-brand-200::selection{--tw-bg-opacity:1;background-color:rgb(192 232 206 / var(--tw-bg-opacity, 1))}.selection\:text-brand-950::selection{--tw-text-opacity:1;color:rgb(13 38 26 / var(--tw-text-opacity, 1))}.hover\:border-brand-600:hover{--tw-border-opacity:1;border-color:rgb(41 128 83 / var(--tw-border-opacity, 1))}.hover\:border-harvest-400:hover{--tw-border-opacity:1;border-color:rgb(251 191 36 / var(--tw-border-opacity, 1))}.hover\:border-brand-400:hover{--tw-border-opacity:1;border-color:rgb(95 186 135 / var(--tw-border-opacity, 1))}.hover\:bg-amber-100:hover{--tw-bg-opacity:1;background-color:rgb(254 243 199 / var(--tw-bg-opacity, 1))}.hover\:bg-brand-100:hover{--tw-bg-opacity:1;background-color:rgb(223 244 230 / var(--tw-bg-opacity, 1))}.hover\:bg-brand-500:hover{--tw-bg-opacity:1;background-color:rgb(56 158 104 / var(--tw-bg-opacity, 1))}.hover\:bg-brand-600:hover{--tw-bg-opacity:1;background-color:rgb(41 128 83 / var(--tw-bg-opacity, 1))}.hover\:bg-brand-800:hover{--tw-bg-opacity:1;background-color:rgb(31 82 56 / var(--tw-bg-opacity, 1))}.hover\:bg-harvest-300:hover{--tw-bg-opacity:1;background-color:rgb(252 211 77 / var(--tw-bg-opacity, 1))}.hover\:bg-red-100:hover{--tw-bg-opacity:1;background-color:rgb(254 226 226 / var(--tw-bg-opacity, 1))}.hover\:bg-red-950:hover{--tw-bg-opacity:1;background-color:rgb(69 10 10 / var(--tw-bg-opacity, 1))}.hover\:bg-stone-100:hover{--tw-bg-opacity:1;background-color:rgb(245 245 244 / var(--tw-bg-opacity, 1))}.hover\:bg-white\/10:hover{background-color:rgb(255 255 255 / 0.1)}.hover\:bg-white\/20:hover{background-color:rgb(255 255 255 / 0.2)}.hover\:text-brand-700:hover{--tw-text-opacity:1;color:rgb(35 102 68 / var(--tw-text-opacity, 1))}.hover\:text-brand-900:hover{--tw-text-opacity:1;color:rgb(26 67 47 / var(--tw-text-opacity, 1))}.hover\:text-harvest-200:hover{--tw-text-opacity:1;color:rgb(253 230 138 / var(--tw-text-opacity, 1))}.hover\:text-white:hover{--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.focus\:outline-none:focus{outline:2px solid transparent;outline-offset:2px}.focus\:ring-2:focus{--tw-ring-offset-shadow:var(--tw-ring-inset) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color);--tw-ring-shadow:var(--tw-ring-inset) 0 0 0 calc(2px + var(--tw-ring-offset-width)) var(--tw-ring-color);box-shadow:var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow, 0 0 #0000)}.focus\:ring-brand-500:focus{--tw-ring-opacity:1;--tw-ring-color:rgb(56 158 104 / var(--tw-ring-opacity, 1))}.focus\:ring-harvest-400:focus{--tw-ring-opacity:1;--tw-ring-color:rgb(251 191 36 / var(--tw-ring-opacity, 1))}.group:hover .group-hover\:scale-105{--tw-scale-x:1.05;--tw-scale-y:1.05;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}@media (min-width: 640px){.sm\:grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.sm\:grid-cols-3{grid-template-columns:repeat(3, minmax(0, 1fr))}.sm\:flex-row{flex-direction:row}.sm\:items-center{align-items:center}.sm\:p-10{padding:2.5rem}.sm\:p-5{padding:1.25rem}.sm\:p-8{padding:2rem}.sm\:px-6{padding-left:1.5rem;padding-right:1.5rem}.sm\:text-3xl{font-size:1.875rem;line-height:2.25rem}.sm\:text-5xl{font-size:3rem;line-height:1}.sm\:text-base{font-size:1rem;line-height:1.5rem}.sm\:text-sm{font-size:0.875rem;line-height:1.25rem}}@media (min-width: 768px){.md\:flex{display:flex}.md\:flex-row{flex-direction:row}.md\:items-end{align-items:flex-end}}@media (min-width: 1024px){.lg\:col-span-5{grid-column:span 5 / span 5}.lg\:col-span-7{grid-column:span 7 / span 7}.lg\:grid-cols-12{grid-template-columns:repeat(12, minmax(0, 1fr))}.lg\:grid-cols-3{grid-template-columns:repeat(3, minmax(0, 1fr))}.lg\:grid-cols-4{grid-template-columns:repeat(4, minmax(0, 1fr))}}</style></head>
+<body class="bg-stone-50 text-stone-900 antialiased selection:bg-brand-200 selection:text-brand-950">
+  <!-- Top Navigation -->
+  <header class="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-stone-200">
+    <div class="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+      <button id="brandBadge" type="button" class="flex items-center gap-3 text-left group focus:outline-none">
+        <span class="w-10 h-10 rounded-2xl bg-brand-900 text-harvest-300 font-black flex items-center justify-center shadow-sm group-hover:scale-105 transition">
+          TG
+        </span>
+        <div>
+          <span class="block text-sm font-black tracking-tight text-brand-950">TILAPIANIGUDO</span>
+          <span class="block text-[11px] text-stone-500 font-medium">Fresh Pond &amp; Garden Harvest</span>
+        </div>
+      </button>
+
+      <nav class="hidden md:flex items-center gap-6 text-sm font-semibold text-stone-600">
+        <a href="#offerings" class="hover:text-brand-700 transition">Offerings</a>
+        <a href="#basket-section" class="hover:text-brand-700 transition">Basket List</a>
+        <a href="#submit-order" class="hover:text-brand-700 transition">Submit Order</a>
+      </nav>
+
+      <a href="#basket-section" class="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-brand-900 text-white text-xs font-extrabold hover:bg-brand-800 transition">
+        <span>Basket</span>
+        <span id="headerCartCount" class="px-2 py-0.5 rounded-full bg-harvest-400 text-brand-950 font-black">2</span>
+      </a>
+    </div>
+  </header>
+
+  <!-- Live Status Banner -->
+  <div id="statusToast" class="hidden max-w-6xl mx-auto px-4 sm:px-6 pt-4">
+    <div class="rounded-2xl bg-brand-950 text-white px-4 py-3 text-xs sm:text-sm font-semibold flex items-center justify-between gap-3 shadow">
+      <span id="statusText">Ready.</span>
+      <button id="closeStatusBtn" type="button" class="text-harvest-300 hover:text-white font-bold">Dismiss</button>
+    </div>
+  </div>
+
+  <!-- Hero Section -->
+  <section class="max-w-6xl mx-auto px-4 sm:px-6 pt-10 pb-8">
+    <div class="rounded-3xl bg-gradient-to-br from-brand-950 via-brand-900 to-brand-800 text-white p-6 sm:p-10 shadow-xl grid lg:grid-cols-12 gap-8 items-center">
+      <div class="lg:col-span-7 space-y-5">
+        <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/10 text-harvest-300 text-xs font-bold">
+          <span>Direct Farm Dispatch</span>
+          <span>•</span>
+          <span>GCash, Personal Visa &amp; Cash</span>
+        </div>
+        <h1 class="text-3xl sm:text-5xl font-black tracking-tight leading-tight">
+          Harvest-fresh tilapia &amp; farm greens, <span class="text-harvest-300">built for your basket.</span>
+        </h1>
+        <p class="text-brand-100 text-sm sm:text-base max-w-2xl leading-relaxed">
+          Pick your items, review your basket list, and submit your order. Payments are accepted via
+          <strong>GCash (09501993649 — Tening T Sucongan)</strong>, <strong>Personal Visa</strong>, or <strong>Cash</strong>.
+        </p>
+        <div class="flex flex-wrap gap-3 pt-1">
+          <a href="#offerings" class="px-5 py-3 rounded-2xl bg-harvest-400 text-brand-950 text-sm font-black hover:bg-harvest-300 transition">
+            Browse Harvest
+          </a>
+          <a href="https://www.facebook.com/RaniejaneTS/" target="_blank" rel="noopener noreferrer" class="px-5 py-3 rounded-2xl bg-white/10 text-white text-sm font-bold hover:bg-white/20 transition">
+            Personal Facebook
+          </a>
+          <a href="https://www.facebook.com/profile.php?id=61598033636110" target="_blank" rel="noopener noreferrer" class="px-5 py-3 rounded-2xl border border-white/25 text-brand-100 text-sm font-bold hover:bg-white/10 transition">
+            Page / Messenger
+          </a>
+        </div>
+      </div>
+
+      <div class="lg:col-span-5 bg-white/10 border border-white/15 rounded-2xl p-5 space-y-4">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-bold uppercase tracking-wider text-harvest-300">Quick Presets</span>
+          <button id="clearCartBtn" type="button" class="text-xs font-bold text-brand-200 hover:text-white underline">Clear Basket</button>
+        </div>
+        <div class="grid sm:grid-cols-2 gap-3">
+          <button type="button" data-preset="family" class="p-4 rounded-2xl bg-brand-950/70 border border-brand-700 text-left hover:border-harvest-400 transition">
+            <span class="block text-sm font-extrabold text-white">Family Basket</span>
+            <span class="block text-xs text-brand-200 mt-1">Tilapia + Greens + Veggies</span>
+          </button>
+          <button type="button" data-preset="budget" class="p-4 rounded-2xl bg-brand-950/70 border border-brand-700 text-left hover:border-harvest-400 transition">
+            <span class="block text-sm font-extrabold text-white">Budget Greens</span>
+            <span class="block text-xs text-brand-200 mt-1">Fresh leafy harvest pack</span>
+          </button>
+        </div>
+        <div class="rounded-xl bg-brand-950/60 p-3.5 text-xs text-brand-100 space-y-1">
+          <p class="font-bold text-harvest-300">Payment Details</p>
+          <p>GCash: <span class="font-mono text-white">09501993649</span> (Tening T Sucongan)</p>
+          <p>Personal Visa &amp; Cash on handoff also accepted.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Catalog / Offerings -->
+  <section id="offerings" class="max-w-6xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+    <div class="flex flex-col md:flex-row md:items-end justify-between gap-4">
+      <div>
+        <p class="text-xs font-extrabold uppercase tracking-wider text-brand-700">Today's Harvest</p>
+        <h2 class="text-2xl sm:text-3xl font-black text-stone-900">Farm Offerings</h2>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <input id="searchInput" type="search" placeholder="Search tilapia, greens..." class="px-4 py-2 rounded-xl bg-white border border-stone-300 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500">
+        <div id="categoryTabs" class="flex flex-wrap gap-1.5">
+          <button type="button" data-cat="All" class="cat-btn px-3.5 py-2 rounded-xl text-xs font-extrabold bg-brand-900 text-white">All</button>
+          <button type="button" data-cat="Fish" class="cat-btn px-3.5 py-2 rounded-xl text-xs font-bold bg-white border border-stone-300 text-stone-700">Fish</button>
+          <button type="button" data-cat="Greens" class="cat-btn px-3.5 py-2 rounded-xl text-xs font-bold bg-white border border-stone-300 text-stone-700">Greens</button>
+          <button type="button" data-cat="Veggies" class="cat-btn px-3.5 py-2 rounded-xl text-xs font-bold bg-white border border-stone-300 text-stone-700">Veggies</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="productsGrid" class="grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
+          <article class="bg-white border border-stone-200 rounded-2xl p-5 flex flex-col justify-between gap-4 shadow-sm hover:border-brand-400 transition">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="px-2.5 py-0.5 rounded-full bg-brand-50 text-brand-800 text-[11px] font-extrabold">Fish</span>
+                <span class="text-sm font-black text-brand-900">₱160.00 / kg</span>
+              </div>
+              <h3 class="text-base font-extrabold text-stone-900">Fresh Tilapia (Medium)</h3>
+              <p class="text-xs text-stone-600">Pond-harvested daily in Balawon, CDO.</p>
+            </div>
+            <button type="button" data-add="tilapia-med" class="w-full py-2.5 rounded-xl bg-brand-900 text-white text-xs font-extrabold hover:bg-brand-800 transition">
+              Add to Basket
+            </button>
+          </article>
+        
+          <article class="bg-white border border-stone-200 rounded-2xl p-5 flex flex-col justify-between gap-4 shadow-sm hover:border-brand-400 transition">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="px-2.5 py-0.5 rounded-full bg-brand-50 text-brand-800 text-[11px] font-extrabold">Fish</span>
+                <span class="text-sm font-black text-brand-900">₱165.00 / kg</span>
+              </div>
+              <h3 class="text-base font-extrabold text-stone-900">Fresh Tilapia (Large)</h3>
+              <p class="text-xs text-stone-600">Firm large pond harvest.</p>
+            </div>
+            <button type="button" data-add="tilapia-lrg" class="w-full py-2.5 rounded-xl bg-brand-900 text-white text-xs font-extrabold hover:bg-brand-800 transition">
+              Add to Basket
+            </button>
+          </article>
+        
+          <article class="bg-white border border-stone-200 rounded-2xl p-5 flex flex-col justify-between gap-4 shadow-sm hover:border-brand-400 transition">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="px-2.5 py-0.5 rounded-full bg-brand-50 text-brand-800 text-[11px] font-extrabold">Greens</span>
+                <span class="text-sm font-black text-brand-900">₱25.00 / bundle</span>
+              </div>
+              <h3 class="text-base font-extrabold text-stone-900">Kangkong (Bundle)</h3>
+              <p class="text-xs text-stone-600">Crisp water spinach bundles (₱20–₱35).</p>
+            </div>
+            <button type="button" data-add="kangkong" class="w-full py-2.5 rounded-xl bg-brand-900 text-white text-xs font-extrabold hover:bg-brand-800 transition">
+              Add to Basket
+            </button>
+          </article>
+        
+          <article class="bg-white border border-stone-200 rounded-2xl p-5 flex flex-col justify-between gap-4 shadow-sm hover:border-brand-400 transition">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="px-2.5 py-0.5 rounded-full bg-brand-50 text-brand-800 text-[11px] font-extrabold">Greens</span>
+                <span class="text-sm font-black text-brand-900">₱20.00 / bundle</span>
+              </div>
+              <h3 class="text-base font-extrabold text-stone-900">Pechay (Bundle)</h3>
+              <p class="text-xs text-stone-600">Tender farm-fresh pechay leaves (₱20–₱35).</p>
+            </div>
+            <button type="button" data-add="pechay" class="w-full py-2.5 rounded-xl bg-brand-900 text-white text-xs font-extrabold hover:bg-brand-800 transition">
+              Add to Basket
+            </button>
+          </article>
+        
+          <article class="bg-white border border-stone-200 rounded-2xl p-5 flex flex-col justify-between gap-4 shadow-sm hover:border-brand-400 transition">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="px-2.5 py-0.5 rounded-full bg-brand-50 text-brand-800 text-[11px] font-extrabold">Veggies</span>
+                <span class="text-sm font-black text-brand-900">₱35.00 / kg</span>
+              </div>
+              <h3 class="text-base font-extrabold text-stone-900">Squash (Kalabasa)</h3>
+              <p class="text-xs text-stone-600">Nutritious squash per kilo.</p>
+            </div>
+            <button type="button" data-add="squash" class="w-full py-2.5 rounded-xl bg-brand-900 text-white text-xs font-extrabold hover:bg-brand-800 transition">
+              Add to Basket
+            </button>
+          </article>
+        
+          <article class="bg-white border border-stone-200 rounded-2xl p-5 flex flex-col justify-between gap-4 shadow-sm hover:border-brand-400 transition">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="px-2.5 py-0.5 rounded-full bg-brand-50 text-brand-800 text-[11px] font-extrabold">Veggies</span>
+                <span class="text-sm font-black text-brand-900">₱35.00 / 1/2 kg</span>
+              </div>
+              <h3 class="text-base font-extrabold text-stone-900">Talong (Half Kilo)</h3>
+              <p class="text-xs text-stone-600">Fresh purple eggplants (₱70/kg, ₱35/half kg).</p>
+            </div>
+            <button type="button" data-add="talong-half" class="w-full py-2.5 rounded-xl bg-brand-900 text-white text-xs font-extrabold hover:bg-brand-800 transition">
+              Add to Basket
+            </button>
+          </article>
+        
+          <article class="bg-white border border-stone-200 rounded-2xl p-5 flex flex-col justify-between gap-4 shadow-sm hover:border-brand-400 transition">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="px-2.5 py-0.5 rounded-full bg-brand-50 text-brand-800 text-[11px] font-extrabold">Veggies</span>
+                <span class="text-sm font-black text-brand-900">₱70.00 / kg</span>
+              </div>
+              <h3 class="text-base font-extrabold text-stone-900">Talong (1 Kilo)</h3>
+              <p class="text-xs text-stone-600">Fresh purple eggplants (₱70/kg).</p>
+            </div>
+            <button type="button" data-add="talong-kg" class="w-full py-2.5 rounded-xl bg-brand-900 text-white text-xs font-extrabold hover:bg-brand-800 transition">
+              Add to Basket
+            </button>
+          </article>
+        
+          <article class="bg-white border border-stone-200 rounded-2xl p-5 flex flex-col justify-between gap-4 shadow-sm hover:border-brand-400 transition">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="px-2.5 py-0.5 rounded-full bg-brand-50 text-brand-800 text-[11px] font-extrabold">Veggies</span>
+                <span class="text-sm font-black text-brand-900">₱35.00 / 1/2 kg</span>
+              </div>
+              <h3 class="text-base font-extrabold text-stone-900">Okra (Half Kilo)</h3>
+              <p class="text-xs text-stone-600">Tender green okra pods (₱70/kg, ₱35/half kg).</p>
+            </div>
+            <button type="button" data-add="okra-half" class="w-full py-2.5 rounded-xl bg-brand-900 text-white text-xs font-extrabold hover:bg-brand-800 transition">
+              Add to Basket
+            </button>
+          </article>
+        
+          <article class="bg-white border border-stone-200 rounded-2xl p-5 flex flex-col justify-between gap-4 shadow-sm hover:border-brand-400 transition">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="px-2.5 py-0.5 rounded-full bg-brand-50 text-brand-800 text-[11px] font-extrabold">Veggies</span>
+                <span class="text-sm font-black text-brand-900">₱70.00 / kg</span>
+              </div>
+              <h3 class="text-base font-extrabold text-stone-900">Okra (1 Kilo)</h3>
+              <p class="text-xs text-stone-600">Tender green okra pods (₱70/kg).</p>
+            </div>
+            <button type="button" data-add="okra-kg" class="w-full py-2.5 rounded-xl bg-brand-900 text-white text-xs font-extrabold hover:bg-brand-800 transition">
+              Add to Basket
+            </button>
+          </article>
+        
+          <article class="bg-white border border-stone-200 rounded-2xl p-5 flex flex-col justify-between gap-4 shadow-sm hover:border-brand-400 transition">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="px-2.5 py-0.5 rounded-full bg-brand-50 text-brand-800 text-[11px] font-extrabold">Veggies</span>
+                <span class="text-sm font-black text-brand-900">₱35.00 / 1/2 kg</span>
+              </div>
+              <h3 class="text-base font-extrabold text-stone-900">Ampalaya (Half Kilo)</h3>
+              <p class="text-xs text-stone-600">Bitter gourd from our garden (₱70/kg, ₱35/half kg).</p>
+            </div>
+            <button type="button" data-add="ampalaya-half" class="w-full py-2.5 rounded-xl bg-brand-900 text-white text-xs font-extrabold hover:bg-brand-800 transition">
+              Add to Basket
+            </button>
+          </article>
+        
+          <article class="bg-white border border-stone-200 rounded-2xl p-5 flex flex-col justify-between gap-4 shadow-sm hover:border-brand-400 transition">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="px-2.5 py-0.5 rounded-full bg-brand-50 text-brand-800 text-[11px] font-extrabold">Veggies</span>
+                <span class="text-sm font-black text-brand-900">₱70.00 / kg</span>
+              </div>
+              <h3 class="text-base font-extrabold text-stone-900">Ampalaya (1 Kilo)</h3>
+              <p class="text-xs text-stone-600">Bitter gourd from our garden (₱70/kg).</p>
+            </div>
+            <button type="button" data-add="ampalaya-kg" class="w-full py-2.5 rounded-xl bg-brand-900 text-white text-xs font-extrabold hover:bg-brand-800 transition">
+              Add to Basket
+            </button>
+          </article>
+        </div>
+  </section>
+
+  <!-- Customer Basket List -->
+  <section id="basket-section" class="max-w-6xl mx-auto px-4 sm:px-6 py-8">
+    <div class="bg-white border border-stone-200 rounded-3xl p-6 sm:p-8 shadow-sm space-y-6">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-stone-100 pb-4">
+        <div>
+          <p class="text-xs font-extrabold uppercase tracking-wider text-brand-700">Customer View</p>
+          <h2 class="text-2xl font-black text-stone-900">Your Basket List</h2>
+        </div>
+        <div class="text-right">
+          <span class="block text-xs text-stone-500 font-semibold">Estimated Total</span>
+          <span id="cartTotalDisplay" class="text-2xl font-black text-brand-800">₱185.00</span>
+        </div>
+      </div>
+
+      <div id="cartItemsList" class="divide-y divide-stone-100">
+                <div class="py-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p class="text-sm font-extrabold text-stone-900">Fresh Tilapia (Medium)</p>
+                    <p class="text-xs text-stone-500">₱160.00 / kg • Subtotal: ₱160.00</p>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button type="button" data-qty-dec="tilapia-med" class="w-8 h-8 rounded-lg border border-stone-300 font-bold hover:bg-stone-100">-</button>
+                    <span class="w-7 text-center text-sm font-black">1</span>
+                    <button type="button" data-qty-inc="tilapia-med" class="w-8 h-8 rounded-lg border border-stone-300 font-bold hover:bg-stone-100">+</button>
+                  </div>
+                </div>
+              
+                <div class="py-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p class="text-sm font-extrabold text-stone-900">Kangkong (Bundle)</p>
+                    <p class="text-xs text-stone-500">₱25.00 / bundle • Subtotal: ₱25.00</p>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button type="button" data-qty-dec="kangkong" class="w-8 h-8 rounded-lg border border-stone-300 font-bold hover:bg-stone-100">-</button>
+                    <span class="w-7 text-center text-sm font-black">1</span>
+                    <button type="button" data-qty-inc="kangkong" class="w-8 h-8 rounded-lg border border-stone-300 font-bold hover:bg-stone-100">+</button>
+                  </div>
+                </div>
+              </div>
+
+      <!-- Submit / Record Order Section (Right after Basket List) -->
+      <div id="submit-order" class="pt-4 border-t border-stone-200 space-y-5">
+        <div>
+          <h3 class="text-lg font-black text-stone-900">Submit &amp; Record Order</h3>
+          <p class="text-xs sm:text-sm text-stone-600">
+            Complete your details below to record this order into the Excel purchase log and prepare your printable receipt.
+          </p>
+        </div>
+
+        <form id="orderForm" class="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div>
+            <label for="customerName" class="block text-xs font-bold text-stone-700 mb-1">Customer Name</label>
+            <input id="customerName" type="text" required="" placeholder="e.g. Maria Santos" class="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500">
+          </div>
+          <div>
+            <label for="customerContact" class="block text-xs font-bold text-stone-700 mb-1">Contact / Mobile (09xx)</label>
+            <input id="customerContact" type="text" placeholder="09xx or Messenger name" class="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500">
+          </div>
+          <div>
+            <label for="paymentMethod" class="block text-xs font-bold text-stone-700 mb-1">Payment Method</label>
+            <select id="paymentMethod" class="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-brand-500">
+              <option value="GCash">GCash</option>
+              <option value="Personal Visa">Personal Visa</option>
+              <option value="Cash">Cash</option>
+            </select>
+          </div>
+          <div>
+            <label for="paymentRef" class="block text-xs font-bold text-stone-700 mb-1">Ref / Last 4 (Optional)</label>
+            <input id="paymentRef" type="text" placeholder="GCash ref or Visa 4 digits" class="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500">
+          </div>
+        </form>
+
+        <div class="flex flex-wrap items-center gap-3">
+          <button id="submitRecordBtn" type="button" class="px-6 py-3 rounded-2xl bg-brand-900 text-white text-sm font-black hover:bg-brand-800 transition shadow">
+            Submit &amp; Record Order
+          </button>
+          <button id="copyOrderBtn" type="button" class="px-5 py-3 rounded-2xl bg-harvest-400 text-brand-950 text-sm font-black hover:bg-harvest-300 transition">
+            Copy Order Text for Messenger
+          </button>
+          <a href="https://www.facebook.com/RaniejaneTS/" target="_blank" rel="noopener noreferrer" class="px-4 py-3 rounded-2xl border border-stone-300 text-stone-800 text-xs font-extrabold hover:bg-stone-100 transition">
+            Open Personal FB
+          </a>
+          <a href="https://www.facebook.com/profile.php?id=61598033636110" target="_blank" rel="noopener noreferrer" class="px-4 py-3 rounded-2xl border border-stone-300 text-stone-800 text-xs font-extrabold hover:bg-stone-100 transition">
+            Open Page
+          </a>
+        </div>
+
+        <!-- Immediate Feedback / Reflection Card after Submitting -->
+        <div id="submissionReceipt" class="hidden rounded-2xl border border-brand-200 bg-brand-50 p-4 sm:p-5 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="inline-flex items-center justify-center w-6 h-6 rounded-full bg-brand-700 text-white text-xs font-black">✓</span>
+              <h4 id="receiptTitle" class="text-sm font-black text-brand-950">Order Recorded</h4>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span id="receiptPrintState" class="px-2.5 py-1 rounded-full bg-white border border-stone-300 text-[11px] font-extrabold text-stone-700">
+                Print: Pending
+              </span>
+              <span id="receiptSmsState" class="px-2.5 py-1 rounded-full bg-white border border-stone-300 text-[11px] font-extrabold text-stone-700">
+                SMS: Pending
+              </span>
+              <span id="receiptSyncBadge" class="px-2.5 py-1 rounded-full bg-white border border-brand-200 text-[11px] font-extrabold text-brand-800">
+                Saved to Excel Log
+              </span>
+            </div>
+          </div>
+          <p id="receiptSummary" class="text-xs sm:text-sm text-stone-700"></p>
+          <div class="flex flex-wrap items-center gap-2 pt-1">
+            <button id="printReceiptBtn" type="button" class="px-4 py-2 rounded-xl bg-brand-900 text-white text-xs font-extrabold hover:bg-brand-800 transition">
+              Print Receipt
+            </button>
+            <button id="sendSmsReceiptBtn" type="button" class="px-4 py-2 rounded-xl bg-harvest-400 text-brand-950 text-xs font-extrabold hover:bg-harvest-300 transition">
+              Send SMS Receipt
+            </button>
+            <button id="simulateSmsFailBtn" type="button" class="px-4 py-2 rounded-xl border border-amber-400 bg-amber-50 text-amber-950 text-xs font-bold hover:bg-amber-100 transition">
+              Test Not Received
+            </button>
+            <button id="markSmsNotReceivedBtn" type="button" class="hidden px-4 py-2 rounded-xl border border-red-300 bg-red-50 text-red-900 text-xs font-bold hover:bg-red-100 transition">
+              Not Received / Retry
+            </button>
+            <button id="copySmsReceiptBtn" type="button" class="hidden px-4 py-2 rounded-xl border border-brand-300 bg-white text-brand-900 text-xs font-bold hover:bg-brand-100 transition">
+              Copy SMS Text
+            </button>
+            <button id="backToBasketBtn" type="button" class="px-4 py-2 rounded-xl border border-brand-300 bg-white text-brand-900 text-xs font-bold hover:bg-brand-100 transition">
+              New Order
+            </button>
+          </div>
+          <p id="receiptActionFeedback" class="text-[11px] font-semibold text-brand-800"></p>
+          <div id="receiptDoneBanner" class="hidden rounded-xl border border-brand-300 bg-white px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span id="receiptDoneText" class="font-bold text-brand-950">Receipt action completed.</span>
+            <button id="doneNewOrderBtn" type="button" class="px-3 py-1.5 rounded-lg bg-brand-900 text-white font-extrabold hover:bg-brand-800 transition">
+              Done &amp; New Order
+            </button>
+          </div>
+          <textarea id="smsReceiptPreview" readonly="" rows="4" class="hidden w-full rounded-xl border border-brand-200 bg-white p-2.5 text-xs font-mono text-stone-800"></textarea>
+          <p class="text-[11px] text-stone-500">
+            Reflected in your private Excel (.CSV) purchase log (and Google Sheet webhook if connected). Customers only see this confirmation—not the full ledger.
+          </p>
+        </div>
+
+        <!-- Dedicated Printable Receipt Card (Shown on Print / Redirect) -->
+        <div id="printReceiptView" class="hidden rounded-2xl border-2 border-dashed border-stone-400 bg-white p-6 space-y-3 text-stone-900 max-w-2xl mx-auto">
+          <div class="flex items-start justify-between gap-4 border-b border-stone-200 pb-3">
+            <div>
+              <p class="text-xs font-extrabold uppercase tracking-wider text-brand-700">Official Farm Receipt</p>
+              <h4 class="text-xl font-black text-brand-950">TILAPIANIGUDO</h4>
+              <p class="text-xs text-stone-500">Balawon, Cagayan de Oro • GCash: 09501993649 (Tening T Sucongan)</p>
+            </div>
+            <span id="printReceiptId" class="font-mono text-xs font-bold bg-stone-100 px-3 py-1 rounded-lg">ORD-000000</span>
+          </div>
+          <div id="printReceiptBody" class="text-sm space-y-3"></div>
+          <p class="text-xs text-stone-500 pt-2 border-t border-stone-100">
+            Thank you for supporting TILAPIANIGUDO. Present this receipt upon pickup or delivery.
+          </p>
+        </div>
+
+        <pre id="orderPreview" class="rounded-2xl bg-stone-900 text-stone-100 p-4 text-xs overflow-x-auto whitespace-pre-wrap">TILAPIANIGUDO ORDER
+Name: Customer
+Items: Fresh Tilapia (Medium) x1 (₱160.00/kg = ₱160.00), Kangkong (Bundle) x1 (₱25.00/bundle = ₱25.00)
+Total: ₱185.00
+Payment: GCash
+GCash: 09501993649 (Tening T Sucongan)</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- Owner-Only Excel (.CSV) Purchase Recorder (Hidden from Customers) -->
+  <section id="bookkeepingPanel" class="hidden max-w-6xl mx-auto px-4 sm:px-6 pb-20">
+    <div class="bg-brand-950 text-white border border-brand-800 rounded-3xl p-6 sm:p-8 space-y-6 shadow-xl">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <p class="text-xs font-bold uppercase tracking-wider text-harvest-300">Owner Only • PIN Protected</p>
+          <h2 class="text-2xl font-black">Excel Purchase Recorder (.CSV)</h2>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <button id="recordBasketBtn" type="button" class="px-4 py-2 rounded-xl bg-harvest-400 text-brand-950 text-xs font-extrabold hover:bg-harvest-300 transition">
+            Record Current Basket
+          </button>
+          <button id="exportCsvBtn" type="button" class="px-4 py-2 rounded-xl bg-brand-600 text-white text-xs font-extrabold hover:bg-brand-500 transition">
+            Export Excel (.CSV)
+          </button>
+          <button id="clearLogBtn" type="button" class="px-4 py-2 rounded-xl border border-red-400/40 text-red-200 text-xs font-bold hover:bg-red-950 transition">
+            Clear Log
+          </button>
+          <button id="lockOwnerBtn" type="button" class="px-4 py-2 rounded-xl border border-white/20 text-brand-100 text-xs font-bold hover:bg-white/10 transition">
+            Lock &amp; Hide
+          </button>
+        </div>
+      </div>
+
+      <!-- Owner PIN Gate -->
+      <div id="ownerPinGate" class="bg-brand-900/80 border border-brand-700 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div class="space-y-1">
+          <p class="text-sm font-extrabold text-harvest-300">Enter Owner PIN to View Records</p>
+          <p class="text-xs text-brand-200">Default PIN is <span class="font-mono font-bold text-white">2026</span> (you can change it after unlocking).</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <input id="ownerPinInput" type="password" inputmode="numeric" maxlength="12" placeholder="Owner PIN" class="px-3.5 py-2 rounded-xl bg-brand-950 border border-brand-700 text-white text-sm w-36 focus:outline-none focus:ring-2 focus:ring-harvest-400">
+          <button id="unlockPinBtn" type="button" class="px-4 py-2 rounded-xl bg-harvest-400 text-brand-950 text-xs font-black hover:bg-harvest-300 transition">
+            Unlock Records
+          </button>
+        </div>
+      </div>
+
+      <!-- Protected Owner Content -->
+      <div id="ownerRecordsContent" class="hidden space-y-6">
+        <div class="flex flex-wrap items-center justify-between gap-3 bg-brand-900/50 border border-brand-800 rounded-2xl px-4 py-3 text-xs">
+          <span class="text-brand-200">
+            Orders are automatically recorded here when submitted. Sheet ref:
+            <a href="https://docs.google.com/spreadsheets/d/1gZRLbRewIpusdXUXdSq_QEs_08-LJkAayUWGOlqpxRo/edit?usp=sharing" target="_blank" rel="noopener noreferrer" class="underline text-harvest-300 hover:text-harvest-200">Google Sheets Price &amp; Log</a>
+          </span>
+          <div class="flex items-center gap-2">
+            <input id="newOwnerPinInput" type="password" inputmode="numeric" maxlength="12" placeholder="New PIN" class="px-3 py-1.5 rounded-lg bg-brand-950 border border-brand-700 text-white w-28 focus:outline-none focus:ring-2 focus:ring-harvest-400">
+            <button id="saveOwnerPinBtn" type="button" class="px-3 py-1.5 rounded-lg bg-brand-700 text-white font-bold hover:bg-brand-600 transition">
+              Change PIN
+            </button>
+          </div>
+        </div>
+
+        <div class="bg-brand-900/40 border border-brand-800 rounded-2xl p-4 space-y-2 text-xs">
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <label for="sheetWebhookInput" class="font-bold text-harvest-300">
+              Google Sheets Apps Script Web App URL (for live auto-append to Sheet <span class="font-mono text-white">1gZRLbRewIpusdXUXdSq_QEs_08-LJkAayUWGOlqpxRo</span>)
+            </label>
+            <span id="sheetSyncStatus" class="text-brand-200 font-semibold">Local CSV active • Webhook not set</span>
+          </div>
+          <div class="flex flex-col sm:flex-row gap-2">
+            <input id="sheetWebhookInput" type="url" placeholder="https://script.google.com/macros/s/.../exec" class="flex-1 px-3.5 py-2 rounded-xl bg-brand-950 border border-brand-700 text-white focus:outline-none focus:ring-2 focus:ring-harvest-400">
+            <button id="saveWebhookBtn" type="button" class="px-4 py-2 rounded-xl bg-harvest-400 text-brand-950 font-extrabold hover:bg-harvest-300 transition">
+              Save Sheet Sync
+            </button>
+            <button id="syncAllToSheetBtn" type="button" class="px-4 py-2 rounded-xl bg-brand-700 text-white font-bold hover:bg-brand-600 transition">
+              Sync All Logs
+            </button>
+            <button id="copyAppsScriptBtn" type="button" class="px-4 py-2 rounded-xl border border-brand-600 text-brand-100 font-bold hover:bg-brand-800 transition">
+              Copy Apps Script
+            </button>
+          </div>
+        </div>
+
+        <div class="bg-brand-900/40 border border-brand-800 rounded-2xl p-4 space-y-2 text-xs">
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <label for="smsWebhookInput" class="font-bold text-harvest-300">
+              SMS Gateway Webhook URL (optional real carrier delivery via Twilio / Semaphore / backend)
+            </label>
+            <span id="smsWebhookStatus" class="text-brand-200 font-semibold">Preview/Copy mode • No SMS webhook set</span>
+          </div>
+          <div class="flex flex-col sm:flex-row gap-2">
+            <input id="smsWebhookInput" type="url" placeholder="https://your-backend.example.com/api/send-sms" class="flex-1 px-3.5 py-2 rounded-xl bg-brand-950 border border-brand-700 text-white focus:outline-none focus:ring-2 focus:ring-harvest-400">
+            <button id="saveSmsWebhookBtn" type="button" class="px-4 py-2 rounded-xl bg-harvest-400 text-brand-950 font-extrabold hover:bg-harvest-300 transition">
+              Save SMS Webhook
+            </button>
+          </div>
+        </div>
+
+        <div class="grid sm:grid-cols-3 gap-4">
+          <div class="rounded-2xl bg-brand-900/70 border border-brand-800 p-4">
+            <span class="block text-xs text-brand-300">Total Recorded Sales</span>
+            <span id="kpiTotalSales" class="text-2xl font-black text-harvest-300">₱0.00</span>
+          </div>
+          <div class="rounded-2xl bg-brand-900/70 border border-brand-800 p-4">
+            <span class="block text-xs text-brand-300">Recorded Orders</span>
+            <span id="kpiOrderCount" class="text-2xl font-black text-white">0</span>
+          </div>
+          <div class="rounded-2xl bg-brand-900/70 border border-brand-800 p-4">
+            <span class="block text-xs text-brand-300">Payment Mix</span>
+            <span id="kpiPaymentMix" class="text-sm font-bold text-brand-100">GCash 0 • Visa 0 • Cash 0</span>
+          </div>
+        </div>
+
+        <div class="overflow-x-auto rounded-2xl border border-brand-800">
+          <table class="w-full text-left text-xs sm:text-sm">
+            <thead class="bg-brand-900 text-brand-200 uppercase text-[11px]">
+              <tr>
+                <th class="px-4 py-3">Date / Time</th>
+                <th class="px-4 py-3">Customer</th>
+                <th class="px-4 py-3">Items</th>
+                <th class="px-4 py-3">Total</th>
+                <th class="px-4 py-3">Payment</th>
+                <th class="px-4 py-3">Ref</th>
+                <th class="px-4 py-3">Sheet Sync</th>
+                <th class="px-4 py-3">Receipt Status</th>
+                <th class="px-4 py-3 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="recordsBody" class="divide-y divide-brand-800/70"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Minimal Footer with Owner Excel Log Access -->
+  <footer class="max-w-6xl mx-auto px-4 sm:px-6 py-8 border-t border-stone-200 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-stone-500">
+    <span>TILAPIANIGUDO • Fresh Pond &amp; Garden Harvest</span>
+    <div class="flex flex-wrap items-center gap-2">
+      <button id="downloadAppBtn" type="button" class="px-3.5 py-1.5 rounded-xl bg-brand-900 text-white font-bold hover:bg-brand-800 transition">
+        Download App (.HTML)
+      </button>
+      <button id="footerOwnerLogBtn" type="button" class="px-3.5 py-1.5 rounded-xl border border-stone-300 bg-white text-stone-700 font-bold hover:border-brand-600 hover:text-brand-900 transition">
+        Owner Excel Log (PIN)
+      </button>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const PRODUCTS = [
+        { id: 'tilapia-med', name: 'Fresh Tilapia (Medium)', category: 'Fish', unit: 'kg', price: 160, note: 'Pond-harvested daily in Balawon, CDO.' },
+        { id: 'tilapia-lrg', name: 'Fresh Tilapia (Large)', category: 'Fish', unit: 'kg', price: 165, note: 'Firm large pond harvest.' },
+        { id: 'kangkong', name: 'Kangkong (Bundle)', category: 'Greens', unit: 'bundle', price: 25, note: 'Crisp water spinach bundles (₱20–₱35).' },
+        { id: 'pechay', name: 'Pechay (Bundle)', category: 'Greens', unit: 'bundle', price: 20, note: 'Tender farm-fresh pechay leaves (₱20–₱35).' },
+        { id: 'squash', name: 'Squash (Kalabasa)', category: 'Veggies', unit: 'kg', price: 35, note: 'Nutritious squash per kilo.' },
+        { id: 'talong-half', name: 'Talong (Half Kilo)', category: 'Veggies', unit: '1/2 kg', price: 35, note: 'Fresh purple eggplants (₱70/kg, ₱35/half kg).' },
+        { id: 'talong-kg', name: 'Talong (1 Kilo)', category: 'Veggies', unit: 'kg', price: 70, note: 'Fresh purple eggplants (₱70/kg).' },
+        { id: 'okra-half', name: 'Okra (Half Kilo)', category: 'Veggies', unit: '1/2 kg', price: 35, note: 'Tender green okra pods (₱70/kg, ₱35/half kg).' },
+        { id: 'okra-kg', name: 'Okra (1 Kilo)', category: 'Veggies', unit: 'kg', price: 70, note: 'Tender green okra pods (₱70/kg).' },
+        { id: 'ampalaya-half', name: 'Ampalaya (Half Kilo)', category: 'Veggies', unit: '1/2 kg', price: 35, note: 'Bitter gourd from our garden (₱70/kg, ₱35/half kg).' },
+        { id: 'ampalaya-kg', name: 'Ampalaya (1 Kilo)', category: 'Veggies', unit: 'kg', price: 70, note: 'Bitter gourd from our garden (₱70/kg).' }
+      ];
+
+      const LOG_KEY = 'tilapianigudo_excel_purchases_v1';
+      const OWNER_PIN_KEY = 'tilapianigudo_owner_pin_v1';
+      const OWNER_AUTH_KEY = 'tilapianigudo_owner_authed_v1';
+      const SHEET_WEBHOOK_KEY = 'tilapianigudo_sheet_webhook_v1';
+      const SMS_WEBHOOK_KEY = 'tilapianigudo_sms_webhook_v1';
+      const DEFAULT_OWNER_PIN = '2026';
+
+      const SEED_OWNER_ORDERS = [
+        {
+          id: 'ORD-SEED-001',
+          timestamp: '2026-12-23 08:15',
+          customer: 'Elena Reyes (Owner Log)',
+          contact: 'FB: Elena Reyes',
+          itemsSummary: 'Fresh Tilapia (Medium) x2, Kangkong (Bundle) x2',
+          total: 370,
+          paymentMethod: 'GCash',
+          ref: 'GC-88412',
+          syncedToSheet: false
+        }
+      ];
+
+      let cart = { 'tilapia-med': 1, 'kangkong': 1 };
+      let activeCategory = 'All';
+      let searchQuery = '';
+      let badgeTaps = 0;
+      let latestReceiptEntry = null;
+      let receiptState = { print: 'pending', sms: 'pending' };
+
+      function escapeCsv(val) {
+        const s = String(val ?? '');
+        return '"' + s.replace(/"/g, '""') + '"';
+      }
+
+      function formatPeso(n) {
+        return '₱' + Number(n || 0).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      }
+
+      function showStatus(msg) {
+        const toast = document.getElementById('statusToast');
+        const text = document.getElementById('statusText');
+        if (!toast || !text) return;
+        text.textContent = msg;
+        toast.classList.remove('hidden');
+      }
+
+      function getOwnerPin() {
+        try {
+          return localStorage.getItem(OWNER_PIN_KEY) || DEFAULT_OWNER_PIN;
+        } catch (e) {
+          return DEFAULT_OWNER_PIN;
+        }
+      }
+
+      function isOwnerAuthenticated() {
+        try {
+          return sessionStorage.getItem(OWNER_AUTH_KEY) === '1';
+        } catch (e) {
+          return false;
+        }
+      }
+
+      function setOwnerAuthenticated(authed) {
+        try {
+          if (authed) sessionStorage.setItem(OWNER_AUTH_KEY, '1');
+          else sessionStorage.removeItem(OWNER_AUTH_KEY);
+        } catch (e) {}
+      }
+
+      function loadLogs() {
+        try {
+          const raw = localStorage.getItem(LOG_KEY);
+          if (raw === null) {
+            localStorage.setItem(LOG_KEY, JSON.stringify(SEED_OWNER_ORDERS));
+            return SEED_OWNER_ORDERS.slice();
+          }
+          const parsed = JSON.parse(raw);
+          return Array.isArray(parsed) ? parsed : [];
+        } catch (e) {
+          return SEED_OWNER_ORDERS.slice();
+        }
+      }
+
+      function saveLogs(logs) {
+        try {
+          localStorage.setItem(LOG_KEY, JSON.stringify(logs));
+        } catch (e) {}
+      }
+
+      function getSheetWebhook() {
+        try {
+          return (localStorage.getItem(SHEET_WEBHOOK_KEY) || '').trim();
+        } catch (e) {
+          return '';
+        }
+      }
+
+      function getSmsWebhook() {
+        try {
+          return (localStorage.getItem(SMS_WEBHOOK_KEY) || '').trim();
+        } catch (e) {
+          return '';
+        }
+      }
+
+      function updateSheetSyncStatus() {
+        const statusEl = document.getElementById('sheetSyncStatus');
+        if (!statusEl) return;
+        const url = getSheetWebhook();
+        statusEl.textContent = url
+          ? 'Google Sheets webhook active • Auto-append enabled'
+          : 'Local CSV active • Webhook not set';
+      }
+
+      function updateSmsWebhookStatus() {
+        const statusEl = document.getElementById('smsWebhookStatus');
+        if (!statusEl) return;
+        const url = getSmsWebhook();
+        statusEl.textContent = url
+          ? 'SMS gateway webhook active • Real send enabled'
+          : 'Preview/Copy mode • No SMS webhook set';
+      }
+
+      async function pushOrderToGoogleSheet(entry) {
+        const url = getSheetWebhook();
+        if (!url || !entry) return false;
+        try {
+          await fetch(url, {
+            method: 'POST',
+            mode: 'no-cors',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              spreadsheetId: '1gZRLbRewIpusdXUXdSq_QEs_08-LJkAayUWGOlqpxRo',
+              order: entry
+            })
+          });
+          const logs = loadLogs().map((row) =>
+            row.id === entry.id ? Object.assign({}, row, { syncedToSheet: true }) : row
+          );
+          saveLogs(logs);
+          entry.syncedToSheet = true;
+          updateSheetSyncStatus();
+          if (isOwnerAuthenticated()) renderLogs();
+          return true;
+        } catch (err) {
+          updateSheetSyncStatus();
+          return false;
+        }
+      }
+
+      function extractPhoneNumber(rawContact) {
+        const cleaned = String(rawContact || '').replace(/[^\d+]/g, '');
+        if (/^09\d{9}$/.test(cleaned)) return '+63' + cleaned.slice(1);
+        if (/^639\d{9}$/.test(cleaned)) return '+' + cleaned;
+        if (/^\+639\d{9}$/.test(cleaned)) return cleaned;
+        return cleaned.length >= 7 ? cleaned : '';
+      }
+
+      function buildSmsReceiptBody(entry) {
+        return [
+          `TILAPIANIGUDO Receipt (${entry.id})`,
+          `Customer: ${entry.customer}`,
+          `Items: ${entry.itemsSummary}`,
+          `Total: ${formatPeso(entry.total)} (${entry.paymentMethod}${entry.ref ? ` Ref:${entry.ref}` : ''})`,
+          `GCash: 09501993649 (Tening T Sucongan)`
+        ].join('\n');
+      }
+
+      async function sendSmsReceipt(forceSimulateNotReceived) {
+        if (!latestReceiptEntry) {
+          showStatus('Submit an order first to send an SMS receipt.');
+          return;
+        }
+        const phone = extractPhoneNumber(latestReceiptEntry.contact || document.getElementById('customerContact')?.value || '');
+        const feedback = document.getElementById('receiptActionFeedback');
+        const preview = document.getElementById('smsReceiptPreview');
+        const copyBtn = document.getElementById('copySmsReceiptBtn');
+        const notReceivedBtn = document.getElementById('markSmsNotReceivedBtn');
+        const smsText = buildSmsReceiptBody(latestReceiptEntry);
+
+        if (preview) {
+          preview.value = smsText;
+          preview.classList.remove('hidden');
+        }
+        if (copyBtn) copyBtn.classList.remove('hidden');
+        if (notReceivedBtn) notReceivedBtn.classList.remove('hidden');
+
+        updateReceiptReflector({ sms: 'sending' });
+        if (feedback) feedback.textContent = `Sending... preparing SMS receipt${phone ? ` for ${phone}` : ''}.`;
+        showStatus('Sending... SMS receipt in progress.');
+
+        if (forceSimulateNotReceived) {
+          window.setTimeout(() => {
+            updateReceiptReflector({ sms: 'not_received' });
+            if (feedback) {
+              feedback.textContent = `Simulated Not Received: message was not delivered${phone ? ` to ${phone}` : ''}. Click Send SMS Receipt to retry.`;
+            }
+            markReceiptCompleted('SMS not received (simulated) — retry or copy text.');
+          }, 600);
+          return;
+        }
+
+        const smsWebhook = getSmsWebhook();
+        if (smsWebhook && phone) {
+          try {
+            await fetch(smsWebhook, {
+              method: 'POST',
+              mode: 'no-cors',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                to: phone,
+                message: smsText,
+                orderId: latestReceiptEntry.id
+              })
+            });
+            updateReceiptReflector({ sms: 'sent' });
+            markReceiptCompleted(`Sent via SMS webhook to ${phone}.`);
+            return;
+          } catch (e) {
+            updateReceiptReflector({ sms: 'not_received' });
+            markReceiptCompleted(`SMS webhook failed for ${phone} — Not Received / Retry.`);
+            return;
+          }
+        }
+
+        if (!phone) {
+          updateReceiptReflector({ sms: 'not_received' });
+          if (feedback) feedback.textContent = 'Not received: no mobile number found. Copy the SMS text below or retry with a number.';
+          showStatus('No mobile number provided — marked as Not Received / Retry.');
+          return;
+        }
+
+        const smsUrl = `sms:${phone}?body=${encodeURIComponent(smsText)}`;
+        const isFramed = window.self !== window.top;
+
+        if (!isFramed) {
+          try {
+            const link = document.createElement('a');
+            link.href = smsUrl;
+            link.rel = 'noopener noreferrer';
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            updateReceiptReflector({ sms: 'sent' });
+            markReceiptCompleted(`SMS app opened for ${phone} — verify receipt was received (or click Not Received / Retry).`);
+          } catch (e) {
+            updateReceiptReflector({ sms: 'not_received' });
+            markReceiptCompleted(`Not received: could not open SMS app for ${phone}.`);
+          }
+        } else {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = smsText;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+          } catch (e) {}
+          window.setTimeout(() => {
+            updateReceiptReflector({ sms: 'not_received' });
+            if (feedback) {
+              feedback.textContent = `Preview mode: SMS draft copied for ${phone}, but carrier delivery cannot be confirmed here (Not Received • Retry). Add an SMS webhook in Owner Log for real sending.`;
+            }
+            markReceiptCompleted('SMS draft copied (preview) — Not Received until sent on a phone/gateway.');
+          }, 600);
+        }
+      }
+
+      function syncOwnerGate() {
+        const authed = isOwnerAuthenticated();
+        const gate = document.getElementById('ownerPinGate');
+        const content = document.getElementById('ownerRecordsContent');
+        if (gate) gate.classList.toggle('hidden', authed);
+        if (content) content.classList.toggle('hidden', !authed);
+        if (authed) renderLogs();
+      }
+
+      function unlockOwnerPanel() {
+        const panel = document.getElementById('bookkeepingPanel');
+        if (panel) {
+          panel.classList.remove('hidden');
+          panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+        syncOwnerGate();
+        showStatus(isOwnerAuthenticated() ? 'Owner Excel Recorder unlocked.' : 'Enter your Owner PIN to view recorded orders.');
+      }
+
+      function renderProducts() {
+        const grid = document.getElementById('productsGrid');
+        if (!grid) return;
+
+        const filtered = PRODUCTS.filter((p) => {
+          const matchesCat = activeCategory === 'All' || p.category === activeCategory;
+          const q = searchQuery.trim().toLowerCase();
+          const matchesSearch = !q || p.name.toLowerCase().includes(q) || p.note.toLowerCase().includes(q);
+          return matchesCat && matchesSearch;
+        });
+
+        grid.innerHTML = filtered.map((p) => `
+          <article class="bg-white border border-stone-200 rounded-2xl p-5 flex flex-col justify-between gap-4 shadow-sm hover:border-brand-400 transition">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="px-2.5 py-0.5 rounded-full bg-brand-50 text-brand-800 text-[11px] font-extrabold">${p.category}</span>
+                <span class="text-sm font-black text-brand-900">${formatPeso(p.price)} / ${p.unit}</span>
+              </div>
+              <h3 class="text-base font-extrabold text-stone-900">${p.name}</h3>
+              <p class="text-xs text-stone-600">${p.note}</p>
+            </div>
+            <button type="button" data-add="${p.id}" class="w-full py-2.5 rounded-xl bg-brand-900 text-white text-xs font-extrabold hover:bg-brand-800 transition">
+              Add to Basket
+            </button>
+          </article>
+        `).join('');
+      }
+
+      function getCartSummary() {
+        let total = 0;
+        let count = 0;
+        const parts = [];
+        const items = [];
+        for (const [id, qty] of Object.entries(cart)) {
+          if (!qty || qty <= 0) continue;
+          const prod = PRODUCTS.find((p) => p.id === id);
+          if (!prod) continue;
+          const lineTotal = prod.price * qty;
+          total += lineTotal;
+          count += qty;
+          parts.push(`${prod.name} x${qty} (${formatPeso(prod.price)}/${prod.unit} = ${formatPeso(lineTotal)})`);
+          items.push({
+            id: prod.id,
+            name: prod.name,
+            unit: prod.unit,
+            price: prod.price,
+            qty,
+            lineTotal
+          });
+        }
+        return { total, count, summary: parts.join(', ') || 'Empty basket', items };
+      }
+
+      function buildOrderText() {
+        const name = (document.getElementById('customerName')?.value || 'Customer').trim();
+        const contact = (document.getElementById('customerContact')?.value || '').trim();
+        const payment = document.getElementById('paymentMethod')?.value || 'GCash';
+        const ref = (document.getElementById('paymentRef')?.value || '').trim();
+        const { total, summary } = getCartSummary();
+
+        return [
+          'TILAPIANIGUDO ORDER',
+          `Name: ${name}`,
+          contact ? `Contact: ${contact}` : null,
+          `Items: ${summary}`,
+          `Total: ${formatPeso(total)}`,
+          `Payment: ${payment}${ref ? ` (Ref: ${ref})` : ''}`,
+          'GCash: 09501993649 (Tening T Sucongan)'
+        ].filter(Boolean).join('\n');
+      }
+
+      function renderCart() {
+        const list = document.getElementById('cartItemsList');
+        const totalEl = document.getElementById('cartTotalDisplay');
+        const headerCount = document.getElementById('headerCartCount');
+        const preview = document.getElementById('orderPreview');
+
+        const { total, count } = getCartSummary();
+        if (totalEl) totalEl.textContent = formatPeso(total);
+        if (headerCount) headerCount.textContent = String(count);
+
+        if (list) {
+          const entries = Object.entries(cart).filter(([, qty]) => qty > 0);
+          if (!entries.length) {
+            list.innerHTML = '<p class="py-6 text-sm text-stone-500">Your basket is empty. Add items from Today\'s Harvest above.</p>';
+          } else {
+            list.innerHTML = entries.map(([id, qty]) => {
+              const p = PRODUCTS.find((item) => item.id === id);
+              if (!p) return '';
+              return `
+                <div class="py-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p class="text-sm font-extrabold text-stone-900">${p.name}</p>
+                    <p class="text-xs text-stone-500">${formatPeso(p.price)} / ${p.unit} • Subtotal: ${formatPeso(p.price * qty)}</p>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button type="button" data-qty-dec="${id}" class="w-8 h-8 rounded-lg border border-stone-300 font-bold hover:bg-stone-100">-</button>
+                    <span class="w-7 text-center text-sm font-black">${qty}</span>
+                    <button type="button" data-qty-inc="${id}" class="w-8 h-8 rounded-lg border border-stone-300 font-bold hover:bg-stone-100">+</button>
+                  </div>
+                </div>
+              `;
+            }).join('');
+          }
+        }
+
+        if (preview) {
+          preview.textContent = buildOrderText();
+        }
+      }
+
+      function markReceiptCompleted(message) {
+        const banner = document.getElementById('receiptDoneBanner');
+        const text = document.getElementById('receiptDoneText');
+        const feedback = document.getElementById('receiptActionFeedback');
+        const badge = document.getElementById('receiptSyncBadge');
+        if (text) text.textContent = message;
+        if (feedback) feedback.textContent = message;
+        if (banner) banner.classList.remove('hidden');
+        if (badge && (receiptState.print === 'printed' || receiptState.sms === 'sent')) {
+          badge.textContent = 'Completed';
+        }
+      }
+
+      function updateReceiptReflector(patch) {
+        receiptState = Object.assign({}, receiptState, patch || {});
+        const printBadge = document.getElementById('receiptPrintState');
+        const smsBadge = document.getElementById('receiptSmsState');
+
+        if (printBadge) {
+          if (receiptState.print === 'printing') {
+            printBadge.textContent = 'Printing...';
+            printBadge.className = 'px-2.5 py-1 rounded-full bg-harvest-100 border border-harvest-400 text-[11px] font-extrabold text-brand-950 animate-pulse';
+          } else if (receiptState.print === 'printed') {
+            printBadge.textContent = 'Printed • Completed';
+            printBadge.className = 'px-2.5 py-1 rounded-full bg-brand-700 border border-brand-700 text-[11px] font-extrabold text-white';
+          } else {
+            printBadge.textContent = 'Print: Pending';
+            printBadge.className = 'px-2.5 py-1 rounded-full bg-white border border-stone-300 text-[11px] font-extrabold text-stone-700';
+          }
+        }
+
+        if (smsBadge) {
+          if (receiptState.sms === 'sending') {
+            smsBadge.textContent = 'Sending...';
+            smsBadge.className = 'px-2.5 py-1 rounded-full bg-harvest-100 border border-harvest-400 text-[11px] font-extrabold text-brand-950 animate-pulse';
+          } else if (receiptState.sms === 'sent') {
+            smsBadge.textContent = 'Sent • Completed';
+            smsBadge.className = 'px-2.5 py-1 rounded-full bg-brand-700 border border-brand-700 text-[11px] font-extrabold text-white';
+          } else if (receiptState.sms === 'not_received') {
+            smsBadge.textContent = 'Not Received • Retry';
+            smsBadge.className = 'px-2.5 py-1 rounded-full bg-red-100 border border-red-400 text-[11px] font-extrabold text-red-900';
+          } else {
+            smsBadge.textContent = 'SMS: Pending';
+            smsBadge.className = 'px-2.5 py-1 rounded-full bg-white border border-stone-300 text-[11px] font-extrabold text-stone-700';
+          }
+        }
+
+        if (latestReceiptEntry) {
+          const logs = loadLogs().map((r) => {
+            if (r.id !== latestReceiptEntry.id) return r;
+            const next = Object.assign({}, r, {
+              printed: r.printed || receiptState.print === 'printed',
+              smsSent: receiptState.sms === 'sent' ? true : (receiptState.sms === 'not_received' ? false : r.smsSent),
+              smsNotReceived: receiptState.sms === 'not_received'
+            });
+            latestReceiptEntry = next;
+            return next;
+          });
+          saveLogs(logs);
+          if (isOwnerAuthenticated()) renderLogs();
+        }
+      }
+
+      function renderSubmissionReceipt(entry, syncState) {
+        latestReceiptEntry = entry;
+        receiptState = {
+          print: entry.printed ? 'printed' : 'pending',
+          sms: entry.smsSent ? 'sent' : 'pending'
+        };
+        const card = document.getElementById('submissionReceipt');
+        const title = document.getElementById('receiptTitle');
+        const badge = document.getElementById('receiptSyncBadge');
+        const summary = document.getElementById('receiptSummary');
+        const feedback = document.getElementById('receiptActionFeedback');
+        const doneBanner = document.getElementById('receiptDoneBanner');
+        const printView = document.getElementById('printReceiptView');
+        const printId = document.getElementById('printReceiptId');
+        const printBody = document.getElementById('printReceiptBody');
+        if (!card || !title || !badge || !summary) return;
+
+        title.textContent = `Order Recorded • ${entry.id}`;
+        summary.textContent = `${entry.customer} — ${entry.itemsSummary} (${formatPeso(entry.total)} via ${entry.paymentMethod}${entry.ref ? `, Ref: ${entry.ref}` : ''}).`;
+        badge.textContent = syncState;
+        updateReceiptReflector(receiptState);
+        if (feedback) feedback.textContent = 'Ready to print or send as an SMS receipt.';
+        if (doneBanner) doneBanner.classList.add('hidden');
+        card.classList.remove('hidden');
+
+        if (printView && printId && printBody) {
+          const items = Array.isArray(entry.items) ? entry.items : [];
+          const itemCount = items.length || 1;
+          const dynamicMaxWidth = Math.min(820, Math.max(420, 400 + itemCount * 36));
+          const rowPadding = itemCount > 8 ? 'py-1 text-xs' : 'py-2 text-sm';
+          printView.style.maxWidth = `${dynamicMaxWidth}px`;
+
+          const rowsHtml = items.length
+            ? items.map((item) => `
+                <tr class="border-b border-stone-100">
+                  <td class="${rowPadding} pr-2 font-semibold text-stone-900">${item.name}</td>
+                  <td class="${rowPadding} px-2 text-right font-mono text-stone-600">${formatPeso(item.price)}/${item.unit}</td>
+                  <td class="${rowPadding} px-2 text-center font-bold text-stone-800">${item.qty}</td>
+                  <td class="${rowPadding} pl-2 text-right font-mono font-bold text-brand-950">${formatPeso(item.lineTotal)}</td>
+                </tr>
+              `).join('')
+            : `
+                <tr>
+                  <td colspan="4" class="py-2 text-stone-700">${entry.itemsSummary}</td>
+                </tr>
+              `;
+
+          printId.textContent = entry.id;
+          printBody.innerHTML = `
+            <div class="grid sm:grid-cols-2 gap-1.5 text-xs sm:text-sm">
+              <p><strong>Date/Time:</strong> ${entry.timestamp}</p>
+              <p><strong>Payment:</strong> ${entry.paymentMethod}${entry.ref ? ` • Ref: ${entry.ref}` : ''}</p>
+              <p class="sm:col-span-2"><strong>Customer:</strong> ${entry.customer}${entry.contact ? ` (${entry.contact})` : ''}</p>
+            </div>
+            <div class="overflow-x-auto border border-stone-200 rounded-xl p-2">
+              <table class="w-full text-left border-collapse">
+                <thead>
+                  <tr class="border-b border-stone-200 text-[11px] uppercase text-stone-500">
+                    <th class="py-1.5 pr-2">Item</th>
+                    <th class="py-1.5 px-2 text-right">Unit Price</th>
+                    <th class="py-1.5 px-2 text-center">Qty</th>
+                    <th class="py-1.5 pl-2 text-right">Subtotal</th>
+                  </tr>
+                </thead>
+                <tbody>${rowsHtml}</tbody>
+              </table>
+            </div>
+            <div class="flex items-center justify-between pt-1">
+              <span class="text-xs text-stone-500">Lines: ${items.length}</span>
+              <p class="text-base font-black text-brand-900">Total: ${formatPeso(entry.total)}</p>
+            </div>
+          `;
+          printView.classList.remove('hidden');
+        }
+      }
+
+      function openPrintReceiptRedirect() {
+        const printView = document.getElementById('printReceiptView');
+        const feedback = document.getElementById('receiptActionFeedback');
+        if (!printView || printView.classList.contains('hidden')) {
+          showStatus('Submit an order first to generate a printable receipt.');
+          return;
+        }
+        updateReceiptReflector({ print: 'printing' });
+        if (feedback) feedback.textContent = 'Printing... opening print dialog for your receipt.';
+        showStatus('Printing... preparing your receipt.');
+        printView.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        window.setTimeout(() => {
+          window.print();
+          window.setTimeout(() => {
+            if (receiptState.print === 'printing') {
+              updateReceiptReflector({ print: 'printed' });
+              markReceiptCompleted('Completed • Receipt printed.');
+            }
+          }, 900);
+        }, 120);
+      }
+
+      async function recordOrderFromBasket(labelPrefix) {
+        const { total, count, summary, items } = getCartSummary();
+        if (count === 0) {
+          showStatus('Add at least one item to the basket before recording.');
+          return;
+        }
+        const customerInput = document.getElementById('customerName');
+        const contactInput = document.getElementById('customerContact');
+        const paymentSelect = document.getElementById('paymentMethod');
+        const refInput = document.getElementById('paymentRef');
+
+        const customer = (customerInput?.value || '').trim() || (labelPrefix ? `${labelPrefix} Entry` : 'Walk-in Buyer');
+        const contact = (contactInput?.value || '').trim();
+        const paymentMethod = paymentSelect?.value || 'GCash';
+        const ref = (refInput?.value || '').trim();
+
+        const now = new Date();
+        const stamp = now.toISOString().slice(0, 16).replace('T', ' ');
+        const entry = {
+          id: 'ORD-' + Date.now().toString().slice(-6),
+          timestamp: stamp,
+          customer,
+          contact,
+          items,
+          itemsSummary: summary,
+          total,
+          paymentMethod,
+          ref,
+          syncedToSheet: false
+        };
+
+        const logs = loadLogs();
+        logs.unshift(entry);
+        saveLogs(logs);
+
+        renderSubmissionReceipt(entry, getSheetWebhook() ? 'Saving to Excel + Syncing Sheet...' : 'Reflected in Excel Log');
+        if (isOwnerAuthenticated()) renderLogs();
+
+        const synced = await pushOrderToGoogleSheet(entry);
+        if (synced) {
+          renderSubmissionReceipt(entry, 'Reflected in Excel + Sheet Synced');
+        }
+        showStatus(`Order recorded to Excel log (${entry.id} • ${formatPeso(total)} via ${paymentMethod}).`);
+      }
+
+      function renderLogs() {
+        const logs = loadLogs();
+        const tbody = document.getElementById('recordsBody');
+        const kpiTotal = document.getElementById('kpiTotalSales');
+        const kpiCount = document.getElementById('kpiOrderCount');
+        const kpiMix = document.getElementById('kpiPaymentMix');
+
+        const totalSales = logs.reduce((sum, r) => sum + Number(r.total || 0), 0);
+        const gcashCount = logs.filter((r) => r.paymentMethod === 'GCash').length;
+        const visaCount = logs.filter((r) => r.paymentMethod === 'Personal Visa').length;
+        const cashCount = logs.filter((r) => r.paymentMethod === 'Cash').length;
+
+        if (kpiTotal) kpiTotal.textContent = formatPeso(totalSales);
+        if (kpiCount) kpiCount.textContent = String(logs.length);
+        if (kpiMix) kpiMix.textContent = `GCash ${gcashCount} • Visa ${visaCount} • Cash ${cashCount}`;
+
+        if (!tbody) return;
+        if (!logs.length) {
+          tbody.innerHTML = '<tr><td colspan="9" class="px-4 py-6 text-center text-brand-300">No recorded orders yet.</td></tr>';
+          return;
+        }
+
+        tbody.innerHTML = logs.map((r) => {
+          const statusParts = [];
+          if (r.printed) statusParts.push('Printed');
+          if (r.smsSent) statusParts.push('SMS Opened');
+          else if (r.smsNotReceived) statusParts.push('SMS Not Received');
+          const statusLabel = statusParts.length
+            ? `${r.printed && r.smsSent ? 'Completed ' : ''}(${statusParts.join(' & ')})`
+            : 'Pending';
+          return `
+          <tr class="hover:bg-brand-900/40">
+            <td class="px-4 py-3 whitespace-nowrap font-mono text-xs text-brand-200">${r.timestamp}</td>
+            <td class="px-4 py-3 font-bold text-white">${r.customer}</td>
+            <td class="px-4 py-3 text-brand-100 max-w-xs">${r.itemsSummary}</td>
+            <td class="px-4 py-3 font-black text-harvest-300 whitespace-nowrap">${formatPeso(r.total)}</td>
+            <td class="px-4 py-3 whitespace-nowrap">${r.paymentMethod}</td>
+            <td class="px-4 py-3 font-mono text-xs text-brand-200">${r.ref || '-'}</td>
+            <td class="px-4 py-3 whitespace-nowrap text-xs font-bold ${r.syncedToSheet ? 'text-brand-300' : 'text-harvest-200'}">${r.syncedToSheet ? 'Synced' : 'Local CSV'}</td>
+            <td class="px-4 py-3 whitespace-nowrap text-xs font-bold ${statusParts.length ? 'text-brand-300' : 'text-stone-300'}">${statusLabel}</td>
+            <td class="px-4 py-3 text-right whitespace-nowrap space-x-1">
+              <button type="button" data-cycle-pay="${r.id}" class="px-2.5 py-1 rounded-lg bg-brand-800 text-xs font-bold hover:bg-brand-700">Switch Pay</button>
+              <button type="button" data-del-log="${r.id}" class="px-2.5 py-1 rounded-lg bg-red-950/80 text-red-200 text-xs font-bold hover:bg-red-900">Delete</button>
+            </td>
+          </tr>
+        `;
+        }).join('');
+      }
+
+      function exportExcelCsv() {
+        const logs = loadLogs();
+        if (!logs.length) {
+          showStatus('No recorded orders to export.');
+          return;
+        }
+        const headers = ['Order ID', 'Date/Time', 'Customer', 'Contact', 'Items', 'Total (PHP)', 'Payment Method', 'Reference'];
+        const rows = logs.map((r) => [
+          escapeCsv(r.id),
+          escapeCsv(r.timestamp),
+          escapeCsv(r.customer),
+          escapeCsv(r.contact),
+          escapeCsv(r.itemsSummary),
+          escapeCsv(Number(r.total || 0).toFixed(2)),
+          escapeCsv(r.paymentMethod),
+          escapeCsv(r.ref)
+        ].join(','));
+
+        const csv = '\uFEFF' + [headers.map(escapeCsv).join(','), ...rows].join('\r\n');
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const day = new Date().toISOString().slice(0, 10);
+        a.href = url;
+        a.download = `TILAPIANIGUDO_Purchases_${day}.csv`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        showStatus('Exported Excel-compatible .CSV file.');
+      }
+
+      function bindEvents() {
+        document.getElementById('closeStatusBtn')?.addEventListener('click', () => {
+          document.getElementById('statusToast')?.classList.add('hidden');
+        });
+
+        document.getElementById('brandBadge')?.addEventListener('click', () => {
+          badgeTaps += 1;
+          if (badgeTaps >= 5) {
+            badgeTaps = 0;
+            unlockOwnerPanel();
+          }
+        });
+
+        document.getElementById('footerOwnerLogBtn')?.addEventListener('click', () => {
+          unlockOwnerPanel();
+        });
+
+        document.getElementById('downloadAppBtn')?.addEventListener('click', () => {
+          try {
+            const html = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+            const blob = new Blob([html], { type: 'text/html;charset=utf-8;' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'TILAPIANIGUDO.html';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+            showStatus('Downloaded TILAPIANIGUDO.html — open it in Chrome/Edge or use Export above.');
+          } catch (e) {
+            showStatus('Use the Export menu in the top-right toolbar to download the file.');
+          }
+        });
+
+        document.getElementById('submitRecordBtn')?.addEventListener('click', async () => {
+          await recordOrderFromBasket('Customer');
+          if (!isOwnerAuthenticated()) {
+            openPrintReceiptRedirect();
+          }
+        });
+
+        document.getElementById('printReceiptBtn')?.addEventListener('click', () => {
+          openPrintReceiptRedirect();
+        });
+
+        document.getElementById('sendSmsReceiptBtn')?.addEventListener('click', () => {
+          sendSmsReceipt(false);
+        });
+
+        document.getElementById('simulateSmsFailBtn')?.addEventListener('click', () => {
+          sendSmsReceipt(true);
+        });
+
+        document.getElementById('markSmsNotReceivedBtn')?.addEventListener('click', () => {
+          if (!latestReceiptEntry) return;
+          updateReceiptReflector({ sms: 'not_received' });
+          const feedback = document.getElementById('receiptActionFeedback');
+          const doneBanner = document.getElementById('receiptDoneBanner');
+          const doneText = document.getElementById('receiptDoneText');
+          if (feedback) feedback.textContent = 'Marked as Not Received. You can copy the SMS text or click Send SMS Receipt to retry.';
+          if (doneText) doneText.textContent = 'SMS not received — retry or use SMS/Messenger.';
+          if (doneBanner) doneBanner.classList.remove('hidden');
+          showStatus('SMS marked as Not Received.');
+        });
+
+        document.getElementById('copySmsReceiptBtn')?.addEventListener('click', () => {
+          const preview = document.getElementById('smsReceiptPreview');
+          const text = preview?.value || (latestReceiptEntry ? buildSmsReceiptBody(latestReceiptEntry) : '');
+          if (!text) return;
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          try {
+            document.execCommand('copy');
+            showStatus('SMS receipt copied to clipboard.');
+            markReceiptCompleted('SMS receipt copied — ready to paste & send.');
+          } catch (e) {
+            showStatus('Select and copy the SMS text box.');
+          }
+          document.body.removeChild(ta);
+        });
+
+        window.addEventListener('afterprint', () => {
+          updateReceiptReflector({ print: 'printed' });
+          markReceiptCompleted('Completed • Receipt printed.');
+        });
+
+        document.getElementById('doneNewOrderBtn')?.addEventListener('click', () => {
+          document.getElementById('backToBasketBtn')?.click();
+        });
+
+        document.getElementById('backToBasketBtn')?.addEventListener('click', () => {
+          cart = {};
+          latestReceiptEntry = null;
+          receiptState = { print: 'pending', sms: 'pending' };
+          renderCart();
+          document.getElementById('submissionReceipt')?.classList.add('hidden');
+          document.getElementById('receiptDoneBanner')?.classList.add('hidden');
+          document.getElementById('printReceiptView')?.classList.add('hidden');
+          document.getElementById('orderForm')?.reset();
+          document.getElementById('offerings')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+
+        document.getElementById('recordBasketBtn')?.addEventListener('click', () => {
+          recordOrderFromBasket('Owner');
+        });
+
+        document.getElementById('copyOrderBtn')?.addEventListener('click', () => {
+          const text = buildOrderText();
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          try {
+            document.execCommand('copy');
+            showStatus('Order text copied for Messenger.');
+          } catch (e) {
+            showStatus('Select and copy the order preview box below.');
+          }
+          document.body.removeChild(ta);
+        });
+
+        document.getElementById('exportCsvBtn')?.addEventListener('click', exportExcelCsv);
+
+        document.getElementById('clearLogBtn')?.addEventListener('click', () => {
+          saveLogs([]);
+          renderLogs();
+          showStatus('Excel purchase log cleared.');
+        });
+
+        document.getElementById('lockOwnerBtn')?.addEventListener('click', () => {
+          setOwnerAuthenticated(false);
+          syncOwnerGate();
+          const panel = document.getElementById('bookkeepingPanel');
+          if (panel) panel.classList.add('hidden');
+          showStatus('Owner Excel Recorder locked and hidden.');
+        });
+
+        document.getElementById('unlockPinBtn')?.addEventListener('click', () => {
+          const pinInput = document.getElementById('ownerPinInput');
+          const entered = (pinInput?.value || '').trim();
+          if (entered === getOwnerPin()) {
+            setOwnerAuthenticated(true);
+            if (pinInput) pinInput.value = '';
+            syncOwnerGate();
+            showStatus('Owner records unlocked.');
+          } else {
+            showStatus('Incorrect Owner PIN.');
+          }
+        });
+
+        document.getElementById('saveOwnerPinBtn')?.addEventListener('click', () => {
+          const newPinInput = document.getElementById('newOwnerPinInput');
+          const nextPin = (newPinInput?.value || '').trim();
+          if (nextPin.length < 4) {
+            showStatus('Choose a PIN with at least 4 characters.');
+            return;
+          }
+          try {
+            localStorage.setItem(OWNER_PIN_KEY, nextPin);
+          } catch (e) {}
+          if (newPinInput) newPinInput.value = '';
+          showStatus('Owner PIN updated for this browser.');
+        });
+
+        document.getElementById('saveWebhookBtn')?.addEventListener('click', () => {
+          const input = document.getElementById('sheetWebhookInput');
+          const url = (input?.value || '').trim();
+          try {
+            if (url) localStorage.setItem(SHEET_WEBHOOK_KEY, url);
+            else localStorage.removeItem(SHEET_WEBHOOK_KEY);
+          } catch (e) {}
+          updateSheetSyncStatus();
+          showStatus(url ? 'Google Sheets sync URL saved.' : 'Google Sheets sync URL cleared.');
+        });
+
+        document.getElementById('saveSmsWebhookBtn')?.addEventListener('click', () => {
+          const input = document.getElementById('smsWebhookInput');
+          const url = (input?.value || '').trim();
+          try {
+            if (url) localStorage.setItem(SMS_WEBHOOK_KEY, url);
+            else localStorage.removeItem(SMS_WEBHOOK_KEY);
+          } catch (e) {}
+          updateSmsWebhookStatus();
+          showStatus(url ? 'SMS gateway webhook saved.' : 'SMS gateway webhook cleared.');
+        });
+
+        document.getElementById('syncAllToSheetBtn')?.addEventListener('click', async () => {
+          const url = getSheetWebhook();
+          if (!url) {
+            showStatus('Paste your Google Apps Script Web App URL first.');
+            return;
+          }
+          const logs = loadLogs();
+          if (!logs.length) {
+            showStatus('No orders to sync.');
+            return;
+          }
+          for (const entry of logs.slice().reverse()) {
+            await pushOrderToGoogleSheet(entry);
+          }
+          showStatus(`Synced ${logs.length} order(s) to your Google Sheet.`);
+        });
+      }
+
+      document.addEventListener('DOMContentLoaded', () => {
+        loadLogs();
+        const webhookInput = document.getElementById('sheetWebhookInput');
+        if (webhookInput) webhookInput.value = getSheetWebhook();
+        const smsWebhookInput = document.getElementById('smsWebhookInput');
+        if (smsWebhookInput) smsWebhookInput.value = getSmsWebhook();
+        updateSheetSyncStatus();
+        updateSmsWebhookStatus();
+        renderProducts();
+        renderCart();
+        bindEvents();
+
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('owner') === '1' || window.location.hash === '#owner-excel') {
+          unlockOwnerPanel();
+        }
+      });
+    })();
+  </script>
+
+</body></html>
